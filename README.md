@@ -1,0 +1,194 @@
+# tinywebp
+
+浏览器和 Node 通用的图片压缩库，目标是「视觉无损」：体积大幅减小，肉眼看不出差别。
+同一套 API、同一批 WASM 编码器，两端输出一致。
+
+- **PNG**：调色板量化（自研，MIT）+ oxipng，效果与 pngquant / TinyPNG 同类
+- **JPEG**：MozJPEG
+- **WebP**：libwebp，支持有损和无损
+- **自动画质**：按 SSIM 目标二分搜索质量参数，而不是固定 `quality=80`
+- **不阻塞**：内置 Worker 池（浏览器 Web Worker / Node `worker_threads`），支持超时和取消
+
+## 安装
+
+本包尚未发布到 npm，在项目里可以直接引用本地目录、tarball 或 git 仓库：
+
+```bash
+pnpm add ../tinywebp            # 本地目录（需先在 tinywebp 里执行 pnpm build）
+pnpm add ./tinywebp-0.1.0.tgz   # pnpm pack 产出的 tarball
+```
+
+要求 Node ≥ 20.6，仅提供 ESM。
+
+## 使用
+
+```ts
+import { compress } from 'tinywebp';
+
+const result = await compress(input); // Uint8Array | ArrayBuffer | Blob
+result.data; // Uint8Array，压缩后的字节
+result.ratio; // 压缩后 / 原始
+```
+
+### Node
+
+```ts
+import { readFile, writeFile } from 'node:fs/promises';
+import { compress } from 'tinywebp';
+
+const result = await compress(await readFile('in.png'), { format: 'webp' });
+await writeFile(`out.${result.extension}`, result.data);
+```
+
+服务端请使用 Worker 池。压缩是 CPU 密集型任务，直接调用 `compress` 会阻塞事件循环：
+
+```ts
+import { createWorkerPool } from 'tinywebp/worker';
+
+const pool = createWorkerPool({ timeoutMs: 10_000 }); // 进程内创建一次，重复使用
+
+const result = await pool.compress(uploadedBytes, { maxWidth: 1920, maxPixels: 25_000_000 });
+```
+
+### 浏览器
+
+```ts
+import { createWorkerPool } from 'tinywebp/worker';
+
+const pool = createWorkerPool();
+
+const result = await pool.compress(file); // File 就是 Blob
+const blob = new Blob([result.data], { type: result.mimeType });
+```
+
+已在 Vite 8 下验证开发模式和生产构建，配置只需要一项：
+
+```ts
+// vite.config.ts
+export default defineConfig({ worker: { format: 'es' } });
+```
+
+完整示例见 [`examples/browser`](examples/browser)（`pnpm install --ignore-workspace && pnpm dev`）。
+
+## 选项
+
+| 选项         | 默认值            | 说明                                                                                            |
+| ------------ | ----------------- | ----------------------------------------------------------------------------------------------- |
+| `format`     | `'auto'`          | `'auto'` 保持原格式，或 `'png'` / `'jpeg'` / `'webp'`                                           |
+| `quality`    | `'auto'`          | JPEG / WebP 质量。`'auto'` 按 `targetSsim` 搜索；`1`–`100` 则固定使用                           |
+| `targetSsim` | `0.97`            | 自动搜索要达到的 SSIM（0–1），越高越保真、文件越大。长边超过约 4500 px 的大图按缩小后的观感评估 |
+| `lossless`   | `false`           | 像素级无损，仅 PNG / WebP                                                                       |
+| `colors`     | 256（带安全回退） | PNG 调色板大小（2–256）。不传时若量化明显损伤画质会自动改用无损；显式传值则始终量化             |
+| `dither`     | `false`           | PNG 误差扩散抖动。256 色下开启会让文件更大、保真度更低；颜色数很少或出现渐变色带时再开启        |
+| `maxWidth`   | 不限制            | 等比缩小到该宽度以内，不会放大                                                                  |
+| `maxHeight`  | 不限制            | 等比缩小到该高度以内，不会放大                                                                  |
+| `background` | `[255, 255, 255]` | 输出 JPEG 时垫在透明像素下面的颜色                                                              |
+| `maxPixels`  | `40_000_000`      | 超过该像素数的图片在解码前被拒绝（防解压炸弹）                                                  |
+| `signal`     | —                 | `AbortSignal`。直接调用时在阶段之间生效；在 Worker 池中会立即终止 Worker                        |
+
+`createWorkerPool({ size, timeoutMs })`：`size` 是最大 Worker 数（Node 默认为空闲核数、最多 4；浏览器默认 2），
+`timeoutMs` 是单张图片的时间上限，超时后终止并替换该 Worker。
+
+## 返回值
+
+```ts
+interface CompressResult {
+  data: Uint8Array;
+  format: 'png' | 'jpeg' | 'webp';
+  mimeType: string;
+  extension: string; // 'png' | 'jpg' | 'webp'
+  width: number;
+  height: number;
+  originalFormat: 'png' | 'jpeg' | 'webp';
+  originalSize: number;
+  size: number;
+  ratio: number; // size / originalSize
+  optimized: boolean; // false 表示压不动，原样返回了输入
+  quality?: number; // 实际使用的 JPEG / WebP 质量
+  lossless: boolean;
+}
+```
+
+另有 `probe(input)`：只读文件头，返回 `{ format, width, height, animated }`，不解码像素。
+
+## 错误
+
+所有主动抛出的错误都是 `TinyWebpError`，按 `error.code` 判断：
+
+| code                    | 含义                                 |
+| ----------------------- | ------------------------------------ |
+| `UNSUPPORTED_FORMAT`    | 不是 PNG / JPEG / WebP               |
+| `UNSUPPORTED_ANIMATION` | 动图（APNG、动态 WebP）              |
+| `INVALID_IMAGE`         | 文件损坏或被截断                     |
+| `INVALID_OPTIONS`       | 选项不合法                           |
+| `IMAGE_TOO_LARGE`       | 超过 `maxPixels`                     |
+| `TIMEOUT`               | 超过 Worker 池的 `timeoutMs`         |
+| `ABORTED`               | 被 `signal` 取消，或 Worker 池已终止 |
+| `WORKER_ERROR`          | Worker 崩溃                          |
+
+## 行为说明与已知限制
+
+- **元数据全部移除**（EXIF、ICC、XMP）。JPEG 的 EXIF 方向会先应用到像素上，图片不会转向。
+  ICC 色彩配置不做转换：广色域（如 Display P3）图片压缩后颜色会按 sRGB 解释，可能略有偏差。
+- **压不小就返回原图**：同格式、未缩放且结果不比原文件小时，返回原始字节，`optimized` 为 `false`。
+- **画质评估只看亮度**：SSIM 在亮度通道上计算，对纯色度损伤不敏感，因此自动搜索的质量不会低于 60。
+- **不支持**：动图、GIF、AVIF、HEIC；16 位 PNG 在有损模式下按 8 位处理。
+- 仅提供 ESM；CommonJS 项目需要 Node ≥ 22.12 的 `require(esm)` 或动态 `import()`。
+
+## 实测数据
+
+Apple M2、Node 22、默认参数，与 TinyPNG 接口及常用命令行工具对比。PSNR / SSIM 相对原图计算，越高越接近原图。
+
+**24 张相机原图**（JPEG，6000×4000，质量 99，共 245 MB）
+
+| 工具                      | 总体积  | 占原图 | PSNR  | SSIM   |
+| ------------------------- | ------- | ------ | ----- | ------ |
+| tinywebp                  | 23.3 MB | 9.5%   | 39.05 | 0.9704 |
+| tinywebp → WebP           | 22.6 MB | 9.2%   | 39.62 | 0.9728 |
+| TinyPNG                   | 25.5 MB | 10.4%  | 38.79 | 0.9733 |
+| ImageMagick `-quality 80` | 48.6 MB | 19.8%  | 41.13 | 0.9809 |
+| cwebp `-q 80`             | 23.2 MB | 9.4%   | 39.79 | 0.9732 |
+
+**9 张已压缩过的小 JPEG**（约 828×470，质量 76）
+
+| 工具                      | 占原图 | PSNR  | SSIM   |
+| ------------------------- | ------ | ----- | ------ |
+| tinywebp                  | 86.4%  | 40.98 | 0.9909 |
+| TinyPNG                   | 86.8%  | 39.87 | 0.9892 |
+| ImageMagick `-quality 80` | 103.4% | 45.05 | 0.9960 |
+
+**3 张插画 PNG**（共 1.84 MB）
+
+| 工具             | 总体积 | 占原图 | PSNR  | SSIM   |
+| ---------------- | ------ | ------ | ----- | ------ |
+| tinywebp         | 567 KB | 30.8%  | 36.24 | 0.9762 |
+| tinywebp → WebP  | 213 KB | 11.6%  | 38.90 | 0.9856 |
+| TinyPNG          | 647 KB | 35.1%  | 36.26 | 0.9661 |
+| pngquant `65-80` | 737 KB | 40.0%  | 35.01 | 0.9723 |
+
+耗时：4 个 Worker 对这 36 张图各做三种输出（共 108 个任务，含 24 张 2400 万像素原图）用时 60 秒。样本量有限，仅供量级参考；
+想要更保真可把 `targetSsim` 调到 `0.975`（相机原图总体积 26.7 MB，SSIM 与 TinyPNG 持平）。
+
+## 开发
+
+```bash
+pnpm install
+pnpm check        # 类型检查 + ESLint + Prettier + 构建 + 测试
+pnpm test         # 构建后运行测试（部分用例针对 dist 和真实 worker 线程）
+pnpm format       # 按 Prettier 格式化
+```
+
+目录结构：
+
+```
+src/core/      与环境无关的全部逻辑（流程、量化、SSIM、Worker 池）
+src/node/      Node 适配：从磁盘加载 WASM、worker_threads
+src/browser/   浏览器适配：由打包器处理 WASM、Web Worker
+test/          Vitest 用例
+examples/      浏览器示例页面
+```
+
+## 许可证
+
+MIT。依赖的编码器来自 [jSquash](https://github.com/jamsinclair/jSquash)（Apache-2.0），
+PNG 量化为自研实现，不包含 GPL 代码，可用于闭源和商业项目。

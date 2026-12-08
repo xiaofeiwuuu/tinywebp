@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>tinywebp 示例</title>
+    <style>
+      body {
+        font:
+          15px/1.5 system-ui,
+          sans-serif;
+        max-width: 880px;
+        margin: 40px auto;
+        padding: 0 16px;
+        color: #1f2328;
+      }
+      #drop {
+        border: 2px dashed #8c959f;
+        border-radius: 12px;
+        padding: 40px;
+        text-align: center;
+        cursor: pointer;
+      }
+      #drop.over {
+        border-color: #0969da;
+        background: #ddf4ff;
+      }
+      .controls {
+        margin: 16px 0;
+        display: flex;
+        gap: 16px;
+        align-items: center;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 8px;
+        border-bottom: 1px solid #d0d7de;
+      }
+      td img {
+        max-width: 120px;
+        max-height: 80px;
+        display: block;
+      }
+      .error {
+        color: #cf222e;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>tinywebp 示例</h1>
+    <p>图片只在本机浏览器内处理，不会上传。</p>
+    <div id="drop">把 PNG / JPEG / WebP 图片拖到这里，或点击选择</div>
+    <input id="file" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden />
+    <div class="controls">
+      <label>
+        输出格式
+        <select id="format">
+          <option value="auto">保持原格式</option>
+          <option value="webp">WebP</option>
+          <option value="jpeg">JPEG</option>
+          <option value="png">PNG</option>
+        </select>
+      </label>
+      <label>
+        最大宽度
+        <input id="maxWidth" type="number" min="1" placeholder="不限制" style="width: 90px" />
+      </label>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>预览</th>
+          <th>文件</th>
+          <th>原始</th>
+          <th>压缩后</th>
+          <th>节省</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
