@@ -2,8 +2,9 @@ import { createCodecs, type Codecs } from './codecs.js';
 import { TinyWebpError, throwIfAborted } from './errors.js';
 import { probeBytes } from './probe.js';
 import { hasAtMostColors, quantize } from './quantize.js';
+import { boxDownscale } from './resize.js';
 import { downscale, sampleForSearch } from './sample.js';
-import { ssim } from './ssim.js';
+import { createScorer } from './score.js';
 import type {
   CompressInput,
   CompressOptions,
@@ -16,9 +17,14 @@ import type {
 
 const DEFAULT_MAX_PIXELS = 40_000_000;
 const DEFAULT_TARGET_SSIM = 0.97;
-/** Luma SSIM cannot see chroma damage, so the search never goes below this. */
+/**
+ * The search never goes below this: under it, artefacts appear that the
+ * score underrates (and files are already well below typical optimiser output).
+ */
 const MIN_QUALITY = 60;
 const MAX_QUALITY = 95;
+/** Share of a downscale always left to the high-quality resampler. */
+const MIN_RESAMPLER_REDUCTION = 2;
 const DEFAULT_COLORS = 256;
 const DITHER_STRENGTH = 0.85;
 /**
@@ -27,6 +33,20 @@ const DITHER_STRENGTH = 0.85;
  * lossless output.
  */
 const PNG_QUANTIZE_FLOOR = 0.85;
+
+/** Encoder settings behind each `effort` level. */
+interface EffortSettings {
+  jpegMode: 'progressive' | 'baseline';
+  jpegThorough: boolean;
+  webpMethod: number;
+  oxipngLevel: number;
+}
+
+const EFFORTS: Record<NonNullable<CompressOptions['effort']>, EffortSettings> = {
+  fast: { jpegMode: 'baseline', jpegThorough: false, webpMethod: 2, oxipngLevel: 1 },
+  balanced: { jpegMode: 'progressive', jpegThorough: false, webpMethod: 4, oxipngLevel: 2 },
+  best: { jpegMode: 'progressive', jpegThorough: true, webpMethod: 6, oxipngLevel: 3 },
+};
 
 const MIME_TYPES: Record<ImageFormat, string> = {
   png: 'image/png',
@@ -48,6 +68,7 @@ interface ResolvedOptions {
   maxHeight: number;
   background: readonly [number, number, number];
   maxPixels: number;
+  effort: EffortSettings;
   signal: AbortSignal | undefined;
 }
 
@@ -82,6 +103,12 @@ function resolveBackground(
   ];
 }
 
+function resolveEffort(effort: CompressOptions['effort']): EffortSettings {
+  const name = effort ?? 'balanced';
+  if (!Object.hasOwn(EFFORTS, name)) throw invalidOption(`Unknown effort: ${String(effort)}`);
+  return EFFORTS[name];
+}
+
 function resolveOptions(options: CompressOptions, sourceFormat: ImageFormat): ResolvedOptions {
   const format = !options.format || options.format === 'auto' ? sourceFormat : options.format;
   if (!Object.hasOwn(MIME_TYPES, format)) {
@@ -106,6 +133,7 @@ function resolveOptions(options: CompressOptions, sourceFormat: ImageFormat): Re
     maxHeight: requireRange('maxHeight', options.maxHeight ?? Infinity, 1, Infinity),
     background: resolveBackground(options.background),
     maxPixels: requireRange('maxPixels', options.maxPixels ?? DEFAULT_MAX_PIXELS, 1, Infinity),
+    effort: resolveEffort(options.effort),
     signal: options.signal,
   };
 }
@@ -154,79 +182,119 @@ function fitWithin(
   };
 }
 
-/** SSIM of two same-sized images, measured the way the quality search does. */
+/** Fidelity of two same-sized images, measured the way the quality search does. */
 function similarity(reference: RawImage, candidate: RawImage): number {
   const a = sampleForSearch(reference);
   const b = sampleForSearch(candidate);
-  return ssim(downscale(a.image, a.scale), downscale(b.image, b.scale));
+  return createScorer(downscale(a.image, a.scale))(downscale(b.image, b.scale));
+}
+
+interface Trial {
+  bytes: Uint8Array;
+  decoded: RawImage;
+}
+
+interface SearchResult {
+  quality: number;
+  /** The finished encode, when a trial already produced exactly the final file. */
+  data?: Uint8Array;
 }
 
 /**
- * Binary-searches the lowest quality whose round-tripped SSIM stays at or
+ * Binary-searches the lowest quality whose round-tripped score stays at or
  * above `targetSsim`, measured on a sample of the image.
+ *
+ * `trialIsFinal` says the trial encoder settings equal the final ones; when
+ * the sample is also the whole image, the winning trial is the answer and the
+ * final encode is skipped.
  */
 async function searchQuality(
   image: RawImage,
-  targetSsim: number,
-  signal: AbortSignal | undefined,
-  roundTrip: (sample: RawImage, quality: number) => Promise<RawImage>,
-): Promise<number> {
+  o: ResolvedOptions,
+  trialIsFinal: boolean,
+  trial: (sample: RawImage, quality: number) => Promise<Trial>,
+): Promise<SearchResult> {
   const { image: sample, scale } = sampleForSearch(image);
-  const reference = downscale(sample, scale);
+  const score = createScorer(downscale(sample, scale));
+  const reusable = trialIsFinal && sample === image;
   let low = MIN_QUALITY;
   let high = MAX_QUALITY;
+  let passed: { quality: number; bytes: Uint8Array } | undefined;
   while (low < high) {
-    throwIfAborted(signal);
+    throwIfAborted(o.signal);
     const quality = (low + high) >> 1;
-    const score = ssim(reference, downscale(await roundTrip(sample, quality), scale));
-    if (score >= targetSsim) high = quality;
-    else low = quality + 1;
+    const { bytes, decoded } = await trial(sample, quality);
+    if (score(downscale(decoded, scale)) >= o.targetSsim) {
+      high = quality;
+      if (reusable) passed = { quality, bytes };
+    } else {
+      low = quality + 1;
+    }
   }
-  return low;
+  return passed?.quality === low ? { quality: low, data: passed.bytes } : { quality: low };
 }
 
-async function encodeJpeg(codecs: Codecs, image: RawImage, o: ResolvedOptions): Promise<Encoded> {
-  const opaque = hasTransparency(image) ? flatten(image, o.background) : image;
-  const quality =
-    o.quality === 'auto'
-      ? await searchQuality(opaque, o.targetSsim, o.signal, async (sample, q) =>
-          codecs.decodeJpeg(await codecs.encodeJpeg(sample, { quality: q })),
-        )
-      : o.quality;
-  return { data: await codecs.encodeJpeg(opaque, { quality }), lossless: false, quality };
+async function encodeJpeg(
+  codecs: Codecs,
+  image: RawImage,
+  o: ResolvedOptions,
+  knownOpaque: boolean,
+): Promise<Encoded> {
+  const opaque = knownOpaque || !hasTransparency(image) ? image : flatten(image, o.background);
+  const { jpegMode: mode, jpegThorough: thorough } = o.effort;
+  // Trials skip progressive scans, which doubles their speed. 'sequential'
+  // keeps the progressive quantization tables, so the decoded pixels (and
+  // hence the chosen quality) match what the final encode will produce.
+  const trialMode = mode === 'progressive' ? 'sequential' : mode;
+  let found: SearchResult | undefined;
+  if (o.quality === 'auto') {
+    found = await searchQuality(opaque, o, trialMode === mode, async (sample, quality) => {
+      const bytes = await codecs.encodeJpeg(sample, { quality, mode: trialMode, thorough });
+      return { bytes, decoded: await codecs.decodeJpeg(bytes) };
+    });
+  }
+  const quality = found?.quality ?? (o.quality as number);
+  const data = found?.data ?? (await codecs.encodeJpeg(opaque, { quality, mode, thorough }));
+  return { data, lossless: false, quality };
 }
 
 async function encodeWebp(codecs: Codecs, image: RawImage, o: ResolvedOptions): Promise<Encoded> {
+  const method = o.effort.webpMethod;
   if (o.lossless) {
-    return {
-      data: await codecs.encodeWebp(image, { quality: 100, lossless: true }),
-      lossless: true,
-    };
+    const data = await codecs.encodeWebp(image, { quality: 100, lossless: true, method });
+    return { data, lossless: true };
   }
-  const quality =
-    o.quality === 'auto'
-      ? await searchQuality(image, o.targetSsim, o.signal, async (sample, q) =>
-          codecs.decodeWebp(await codecs.encodeWebp(sample, { quality: q, lossless: false })),
-        )
-      : o.quality;
-  const data = await codecs.encodeWebp(image, { quality, lossless: false });
+  let found: SearchResult | undefined;
+  if (o.quality === 'auto') {
+    // libwebp's quality/fidelity curve depends on `method`, so trials use the final one.
+    found = await searchQuality(image, o, true, async (sample, quality) => {
+      const bytes = await codecs.encodeWebp(sample, { quality, lossless: false, method });
+      return { bytes, decoded: await codecs.decodeWebp(bytes) };
+    });
+  }
+  const quality = found?.quality ?? (o.quality as number);
+  const data =
+    found?.data ?? (await codecs.encodeWebp(image, { quality, lossless: false, method }));
   return { data, lossless: false, quality };
 }
 
 async function encodePng(codecs: Codecs, image: RawImage, o: ResolvedOptions): Promise<Encoded> {
   const colors = o.colors ?? DEFAULT_COLORS;
-  if (o.lossless || hasAtMostColors(image, colors)) {
-    return { data: await codecs.encodePng(image, { exact: true }), lossless: true };
-  }
+  const level = o.effort.oxipngLevel;
+  const exactPng = async (): Promise<Encoded> => ({
+    data: await codecs.encodePng(image, { exact: true, level }),
+    lossless: true,
+  });
+  if (o.lossless || hasAtMostColors(image, colors)) return exactPng();
   const quantized = quantize(image, {
     maxColors: colors,
     dither: o.dither ? DITHER_STRENGTH : 0,
   }).image;
   throwIfAborted(o.signal);
   // An explicit `colors` is an instruction; only the default gets the safety net.
-  const tooLossy = o.colors === undefined && similarity(image, quantized) < PNG_QUANTIZE_FLOOR;
-  if (tooLossy) return { data: await codecs.encodePng(image, { exact: true }), lossless: true };
-  return { data: await codecs.encodePng(quantized, { exact: false }), lossless: false };
+  if (o.colors === undefined && similarity(image, quantized) < PNG_QUANTIZE_FLOOR)
+    return exactPng();
+  return { data: await codecs.encodePng(quantized, { exact: false, level }), lossless: false };
 }
 
 export function createCompressor(platform: Platform): Compressor {
@@ -238,9 +306,9 @@ export function createCompressor(platform: Platform): Compressor {
     return codecs.decodeWebp(bytes);
   };
 
-  const encode = (image: RawImage, o: ResolvedOptions): Promise<Encoded> => {
+  const encode = (image: RawImage, o: ResolvedOptions, knownOpaque: boolean): Promise<Encoded> => {
     if (o.format === 'png') return encodePng(codecs, image, o);
-    if (o.format === 'jpeg') return encodeJpeg(codecs, image, o);
+    if (o.format === 'jpeg') return encodeJpeg(codecs, image, o, knownOpaque);
     return encodeWebp(codecs, image, o);
   };
 
@@ -282,7 +350,8 @@ export function createCompressor(platform: Platform): Compressor {
       if (o.lossless && sameFormat && fitsAsIs) {
         // Recompress the file itself so 16-bit PNGs stay 16-bit.
         try {
-          encoded = { data: await codecs.optimisePng(bytes), lossless: true };
+          const data = await codecs.optimisePng(bytes, o.effort.oxipngLevel);
+          encoded = { data, lossless: true };
         } catch (cause) {
           throw decodeFailed(cause);
         }
@@ -299,11 +368,20 @@ export function createCompressor(platform: Platform): Compressor {
         const fitted = fitWithin(image.width, image.height, o.maxWidth, o.maxHeight);
         resized = fitted.width !== image.width || fitted.height !== image.height;
         if (resized) {
-          image = await codecs.resize(image, fitted.width, fitted.height);
+          // For big reductions, a cheap box filter goes part of the way and the
+          // Lanczos resampler still does the last 2× or more, which keeps the
+          // result within ~50 dB of Lanczos alone at a fraction of the time.
+          const ratio = Math.min(image.width / fitted.width, image.height / fitted.height);
+          const factor = Math.floor(ratio / MIN_RESAMPLER_REDUCTION);
+          image = boxDownscale(image, factor);
+          if (image.width !== fitted.width || image.height !== fitted.height) {
+            image = await codecs.resize(image, fitted.width, fitted.height);
+          }
           throwIfAborted(o.signal);
         }
         ({ width, height } = image);
-        encoded = await encode(image, o);
+        // JPEG has no alpha channel, so a JPEG source needs no transparency scan.
+        encoded = await encode(image, o, info.format === 'jpeg');
       }
       throwIfAborted(o.signal);
 

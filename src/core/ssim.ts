@@ -14,7 +14,7 @@ const WORST_SHARE = 0.25;
  * Luma plane with transparency composited over mid-grey, so that changes in
  * either colour or alpha show up as luma differences.
  */
-function toLuma(image: RawImage): Float32Array {
+export function toLuma(image: RawImage): Float32Array {
   const { data } = image;
   const luma = new Float32Array(data.length >> 2);
   for (let i = 0, p = 0; i < data.length; i += 4, p++) {
@@ -37,8 +37,11 @@ export function ssim(reference: RawImage, candidate: RawImage): number {
   if (candidate.width !== width || candidate.height !== height) {
     throw new RangeError('ssim: images must have identical dimensions');
   }
-  const a = toLuma(reference);
-  const b = toLuma(candidate);
+  return lumaSsim(toLuma(reference), toLuma(candidate), width, height);
+}
+
+/** {@link ssim} on two precomputed luma planes of `width` × `height`. */
+export function lumaSsim(a: Float32Array, b: Float32Array, width: number, height: number): number {
   const windowWidth = Math.min(WINDOW, width);
   const windowHeight = Math.min(WINDOW, height);
   const samples = windowWidth * windowHeight;

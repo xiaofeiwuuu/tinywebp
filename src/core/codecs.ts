@@ -9,11 +9,33 @@ import type { Platform, RawImage, WasmAsset } from './types.js';
 
 export interface JpegEncodeOptions {
   quality: number;
+  /**
+   * - `'progressive'`: smallest, about twice the encode time of the others.
+   * - `'baseline'`: single scan, readable by every decoder, ~2% larger.
+   * - `'sequential'`: single scan with the same quantization tables as
+   *   `'progressive'`, so it decodes to the same pixels. Its tables can
+   *   exceed what baseline decoders accept: for trial encodes only.
+   */
+  mode: 'progressive' | 'baseline' | 'sequential';
+  /** Extra trellis passes: a few percent smaller, ~20% slower. */
+  thorough: boolean;
 }
 
 export interface WebpEncodeOptions {
   quality: number;
   lossless: boolean;
+  /** libwebp speed/size trade-off, 0 (fastest) – 6 (smallest). */
+  method: number;
+}
+
+export interface PngEncodeOptions {
+  /**
+   * `false` lets the RGB of fully transparent pixels be rewritten (invisible,
+   * and smaller); `true` preserves every byte.
+   */
+  exact: boolean;
+  /** oxipng optimisation level, 1 (fastest) – 4 (smallest). */
+  level: number;
 }
 
 export interface Codecs {
@@ -22,21 +44,21 @@ export interface Codecs {
   decodeWebp(bytes: Uint8Array): Promise<RawImage>;
   encodeJpeg(image: RawImage, options: JpegEncodeOptions): Promise<Uint8Array>;
   encodeWebp(image: RawImage, options: WebpEncodeOptions): Promise<Uint8Array>;
-  /**
-   * Losslessly encodes raw pixels as the smallest PNG oxipng can find.
-   * With `exact: false` the RGB of fully transparent pixels may be rewritten
-   * (invisible, and smaller); `exact: true` preserves every byte.
-   */
-  encodePng(image: RawImage, options: { exact: boolean }): Promise<Uint8Array>;
+  /** Losslessly encodes raw pixels as PNG. */
+  encodePng(image: RawImage, options: PngEncodeOptions): Promise<Uint8Array>;
   /** Losslessly recompresses an existing PNG file, keeping its bit depth. */
-  optimisePng(bytes: Uint8Array): Promise<Uint8Array>;
+  optimisePng(bytes: Uint8Array, level: number): Promise<Uint8Array>;
   resize(image: RawImage, width: number, height: number): Promise<RawImage>;
 }
 
 /** jSquash `init` functions accept a precompiled module; their typings vary. */
-type Init = (module?: WebAssembly.Module) => unknown;
+type Init = (module?: WebAssembly.Module, emscriptenOptions?: object) => unknown;
 
-const OXIPNG_LEVEL = 2;
+/**
+ * libjpeg prints a caution for every `'sequential'` encode with coarse tables.
+ * That is expected for trial encodes and must not reach the host's stderr.
+ */
+const QUIET = { printErr: () => undefined };
 
 /** Copies into a standalone ArrayBuffer, as the Emscripten bindings require. */
 const toArrayBuffer = (bytes: Uint8Array): ArrayBuffer =>
@@ -56,8 +78,9 @@ function once<T>(factory: () => Promise<T>): () => Promise<T> {
 }
 
 export function createCodecs(platform: Platform): Codecs {
-  const start = async (init: Init, asset: WasmAsset): Promise<void> => {
-    await init(await platform.loadWasm(asset));
+  const start = async (init: Init, asset: WasmAsset, options?: object): Promise<void> => {
+    const module = await platform.loadWasm(asset);
+    await (options ? init(module, options) : init(module));
   };
 
   const png = once(async () => {
@@ -81,7 +104,7 @@ export function createCodecs(platform: Platform): Codecs {
 
   const jpegEncoder = once(async () => {
     const module = await import('@jsquash/jpeg/encode.js');
-    await start(module.init as Init, 'jpeg-enc');
+    await start(module.init as Init, 'jpeg-enc', QUIET);
     return module.default;
   });
 
@@ -119,22 +142,32 @@ export function createCodecs(platform: Platform): Codecs {
     async decodeWebp(bytes) {
       return (await webpDecoder())(toArrayBuffer(bytes));
     },
-    async encodeJpeg(image, { quality }) {
+    async encodeJpeg(image, { quality, mode, thorough }) {
       const encode = await jpegEncoder();
-      return new Uint8Array(await encode(asImageData(image), { quality }));
-    },
-    async encodeWebp(image, { quality, lossless }) {
-      const encode = await webpEncoder();
-      const options = lossless ? { lossless: 1, quality: 75, exact: 1 } : { quality, method: 4 };
+      const options = {
+        quality,
+        baseline: mode === 'baseline',
+        progressive: mode === 'progressive',
+        trellis_multipass: thorough,
+        trellis_opt_zero: thorough,
+        trellis_opt_table: thorough,
+      };
       return new Uint8Array(await encode(asImageData(image), options));
     },
-    async encodePng(image, { exact }) {
-      const { optimise_raw } = await oxipng();
-      return optimise_raw(image.data, image.width, image.height, OXIPNG_LEVEL, false, !exact);
+    async encodeWebp(image, { quality, lossless, method }) {
+      const encode = await webpEncoder();
+      const options = lossless
+        ? { lossless: 1, quality: 75, method, exact: 1 }
+        : { quality, method };
+      return new Uint8Array(await encode(asImageData(image), options));
     },
-    async optimisePng(bytes) {
+    async encodePng(image, { exact, level }) {
+      const { optimise_raw } = await oxipng();
+      return optimise_raw(image.data, image.width, image.height, level, false, !exact);
+    },
+    async optimisePng(bytes, level) {
       const { optimise } = await oxipng();
-      return optimise(bytes, OXIPNG_LEVEL, false, false);
+      return optimise(bytes, level, false, false);
     },
     async resize(image, width, height) {
       const resize = await resizer();

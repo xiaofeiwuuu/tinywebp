@@ -31,7 +31,7 @@ const KMEANS_PASSES = 3;
 /** Channel weights (R, G, B, A) applied to squared distances. */
 const WEIGHTS = [0.6, 1.0, 0.45, 1.0] as const;
 /** Histogram entries allowed before colour precision is reduced by one bit. */
-const MAX_HISTOGRAM_ENTRIES = 1 << 17;
+const MAX_HISTOGRAM_ENTRIES = 1 << 15;
 const HASH_BITS = 19;
 /** Alpha below this is treated as fully transparent. */
 const TRANSPARENT_BELOW = 8;
@@ -223,12 +223,14 @@ function nearest(palette: Float32Array, r: number, g: number, b: number, a: numb
   let best = 0;
   let bestDistance = Infinity;
   for (let p = 0, index = 0; p < palette.length; p += 4, index++) {
-    const dr = palette[p] - r;
+    // Green carries the most weight, so it rules out most entries on its own.
     const dg = palette[p + 1] - g;
+    let distance = dg * dg * WEIGHTS[1];
+    if (distance >= bestDistance) continue;
+    const dr = palette[p] - r;
     const db = palette[p + 2] - b;
     const da = palette[p + 3] - a;
-    const distance =
-      dr * dr * WEIGHTS[0] + dg * dg * WEIGHTS[1] + db * db * WEIGHTS[2] + da * da * WEIGHTS[3];
+    distance += dr * dr * WEIGHTS[0] + db * db * WEIGHTS[2] + da * da * WEIGHTS[3];
     if (distance < bestDistance) {
       bestDistance = distance;
       best = index;

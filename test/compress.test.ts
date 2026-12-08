@@ -8,7 +8,10 @@ import {
   flatColors,
   hardForPalette,
   photoLike,
+  toJpeg,
+  toLosslessWebp,
   toPng,
+  toWebp,
   withAlphaRamp,
   withAnimationChunk,
   withExifOrientation,
@@ -25,8 +28,8 @@ let flatPng: Uint8Array;
 beforeAll(async () => {
   const photo = photoLike(WIDTH, HEIGHT);
   photoPng = await toPng(photo);
-  photoJpeg = await codecs.encodeJpeg(photo, { quality: 98 });
-  photoWebp = await codecs.encodeWebp(photo, { quality: 98, lossless: false });
+  photoJpeg = await toJpeg(photo, 98);
+  photoWebp = await toWebp(photo, 98);
   flatPng = await toPng(flatColors(WIDTH, HEIGHT));
 });
 
@@ -45,10 +48,7 @@ describe('probe', () => {
     expect(await probe(photoPng)).toEqual({ format: 'png', ...expected });
     expect(await probe(photoJpeg)).toEqual({ format: 'jpeg', ...expected });
     expect(await probe(photoWebp)).toEqual({ format: 'webp', ...expected });
-    const losslessWebp = await codecs.encodeWebp(photoLike(WIDTH, HEIGHT), {
-      quality: 100,
-      lossless: true,
-    });
+    const losslessWebp = await toLosslessWebp(photoLike(WIDTH, HEIGHT));
     expect(await probe(losslessWebp)).toEqual({ format: 'webp', ...expected });
   });
 
@@ -85,7 +85,7 @@ describe('compress: PNG', () => {
 
   it('falls back to lossless when a palette would visibly degrade the image', async () => {
     const source = hardForPalette(160, 160);
-    const webp = await codecs.encodeWebp(source, { quality: 100, lossless: true });
+    const webp = await toLosslessWebp(source);
     const result = await compress(webp, { format: 'png' });
     expect(result.lossless).toBe(true);
     expect((await codecs.decodePng(result.data)).data).toEqual(source.data);
@@ -111,7 +111,7 @@ describe('compress: PNG', () => {
 
   it('keeps an image that already fits the palette pixel-exact', async () => {
     const source = flatColors(WIDTH, HEIGHT);
-    const bloated = await codecs.encodeWebp(source, { quality: 100, lossless: true });
+    const bloated = await toLosslessWebp(source);
     const result = await compress(bloated, { format: 'png' });
     expect(result.lossless).toBe(true);
     expect((await codecs.decodePng(result.data)).data).toEqual(source.data);
@@ -214,6 +214,55 @@ describe('compress: JPEG and WebP', () => {
   });
 });
 
+describe('compress: effort', () => {
+  it('trades size for speed without changing the chosen quality much', async () => {
+    const fast = await compress(photoJpeg, { effort: 'fast' });
+    const balanced = await compress(photoJpeg);
+    const best = await compress(photoJpeg, { effort: 'best' });
+    expect(Math.abs(fast.quality! - balanced.quality!)).toBeLessThanOrEqual(2);
+    expect(Math.abs(best.quality! - balanced.quality!)).toBeLessThanOrEqual(2);
+    expect(await probe(fast.data)).toMatchObject({ format: 'jpeg', width: WIDTH, height: HEIGHT });
+  });
+
+  it('applies to every output format', async () => {
+    for (const format of ['png', 'jpeg', 'webp'] as const) {
+      for (const effort of ['fast', 'best'] as const) {
+        const result = await compress(photoPng, { format, effort });
+        const decoded = await probe(result.data);
+        expect(decoded).toMatchObject({ format, width: WIDTH, height: HEIGHT });
+      }
+    }
+  });
+
+  it('writes a plain baseline JPEG when fast', async () => {
+    const hasMarker = (bytes: Uint8Array, marker: number): boolean =>
+      bytes.some((byte, i) => byte === 0xff && bytes[i + 1] === marker);
+    const fast = await compress(photoJpeg, { effort: 'fast' });
+    const balanced = await compress(photoJpeg);
+    expect(hasMarker(fast.data, 0xc0)).toBe(true); // SOF0: baseline
+    expect(hasMarker(balanced.data, 0xc2)).toBe(true); // SOF2: progressive
+  });
+
+  it('gives the same file whether or not the search could reuse a trial', async () => {
+    // Small images are searched whole, so the WebP search hands back its
+    // winning trial instead of encoding again; the bytes must be identical.
+    const auto = await compress(photoPng, { format: 'webp' });
+    const fixed = await compress(photoPng, { format: 'webp', quality: auto.quality! });
+    expect(auto.data).toEqual(fixed.data);
+    const autoJpeg = await compress(photoPng, { format: 'jpeg', effort: 'fast' });
+    const fixedJpeg = await compress(photoPng, {
+      format: 'jpeg',
+      effort: 'fast',
+      quality: autoJpeg.quality!,
+    });
+    expect(autoJpeg.data).toEqual(fixedJpeg.data);
+  });
+
+  it('rejects unknown levels', async () => {
+    await rejectsWith(compress(photoPng, { effort: 'turbo' as 'fast' }), 'INVALID_OPTIONS');
+  });
+});
+
 describe('compress: resizing', () => {
   it('fits within maxWidth / maxHeight keeping aspect ratio', async () => {
     const byWidth = await compress(photoPng, { maxWidth: 160 });
@@ -233,6 +282,13 @@ describe('compress: resizing', () => {
     expect([untouched.width, untouched.height]).toEqual([240, 320]);
     expect(untouched.optimized).toBe(false);
     expect(untouched.data).toBe(portrait);
+  });
+
+  it('hits the exact target size for large reductions', async () => {
+    const big = await toJpeg(photoLike(1203, 901), 90);
+    const result = await compress(big, { maxWidth: 100 });
+    expect([result.width, result.height]).toEqual([100, 75]);
+    expect(await probe(result.data)).toMatchObject({ width: 100, height: 75 });
   });
 
   it('never upscales', async () => {

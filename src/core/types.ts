@@ -60,6 +60,16 @@ export interface CompressOptions {
    * bomb guard). Default 40 000 000.
    */
   maxPixels?: number;
+  /**
+   * Speed / size trade-off of the encoders. Default `'balanced'`.
+   * - `'fast'`: JPEG ~25% faster and ~4% larger (baseline instead of
+   *   progressive); WebP about twice as fast at similar size; PNG ~20% faster
+   *   and ~2% larger.
+   * - `'best'`: 2–4% smaller for 20–40% more time (PNG about 2.5× the time).
+   *
+   * Visual quality is governed by `quality` / `targetSsim`, not by this.
+   */
+  effort?: 'fast' | 'balanced' | 'best';
   /** Aborts between pipeline stages. Use the worker pool to interrupt a stage. */
   signal?: AbortSignal;
 }

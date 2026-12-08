@@ -6,7 +6,16 @@ export const codecs = createCodecs(nodePlatform);
 
 /** Encodes pixels as a byte-exact PNG fixture. */
 export const toPng = (image: RawImage): Promise<Uint8Array> =>
-  codecs.encodePng(image, { exact: true });
+  codecs.encodePng(image, { exact: true, level: 2 });
+
+export const toJpeg = (image: RawImage, quality: number): Promise<Uint8Array> =>
+  codecs.encodeJpeg(image, { quality, mode: 'progressive', thorough: false });
+
+export const toWebp = (image: RawImage, quality: number): Promise<Uint8Array> =>
+  codecs.encodeWebp(image, { quality, lossless: false, method: 4 });
+
+export const toLosslessWebp = (image: RawImage): Promise<Uint8Array> =>
+  codecs.encodeWebp(image, { quality: 100, lossless: true, method: 4 });
 
 /** Deterministic pseudo-random generator so fixtures are stable across runs. */
 function mulberry32(seed: number): () => number {
