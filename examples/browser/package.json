@@ -11,6 +11,6 @@
     "tinywebp": "link:../.."
   },
   "devDependencies": {
-    "vite": "latest"
+    "vite": "^8.4.2"
   }
 }

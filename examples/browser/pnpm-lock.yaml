@@ -13,7 +13,7 @@ importers:
         version: link:../..
     devDependencies:
       vite:
-        specifier: latest
+        specifier: ^8.4.2
         version: 8.4.2
 
 packages:

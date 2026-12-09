@@ -1,6 +1,6 @@
 {
   "name": "tinywebp",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Isomorphic (browser + Node) visually-lossless image compression built on WASM codecs",
   "license": "MIT",
   "repository": {

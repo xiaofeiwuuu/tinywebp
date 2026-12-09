@@ -2,3 +2,4 @@ dist
 coverage
 pnpm-lock.yaml
 examples/browser/dist
+examples/browser/pnpm-lock.yaml

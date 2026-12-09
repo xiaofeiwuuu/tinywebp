@@ -38,6 +38,9 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm test:browser
+      - name: Build the example against the built package
+        working-directory: examples/browser
+        run: pnpm install --ignore-workspace --frozen-lockfile && pnpm build
 
   # Publishes whenever main carries a version that npm does not have yet:
   # bump "version" in package.json, push, and the release happens here.

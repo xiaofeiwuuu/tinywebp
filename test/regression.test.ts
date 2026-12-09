@@ -16,7 +16,7 @@ import { areaDownscale } from '../src/core/resize.js';
 import { score } from '../src/core/score.js';
 import { ssim } from '../src/core/ssim.js';
 import type { Platform, RawImage } from '../src/core/types.js';
-import { compress, probe } from '../src/node/index.js';
+import { compress, probe, toBlob } from '../src/node/index.js';
 import { nodePlatform } from '../src/node/platform.js';
 import {
   codecs,
@@ -425,5 +425,23 @@ describe('metadata', () => {
     const source = withPngChunk(await toPng(photoLike(64, 48)), 'tEXt', comment);
     const result = await compress(source, { format: 'webp' });
     expect(Buffer.from(result.data).includes('secret-note')).toBe(false);
+  });
+});
+
+describe('toBlob', () => {
+  it('wraps the bytes with the right type', async () => {
+    const result = await compress(await toPng(photoLike(40, 30)), { format: 'webp' });
+    const blob = toBlob(result);
+    expect(blob.type).toBe('image/webp');
+    expect(new Uint8Array(await blob.arrayBuffer())).toEqual(result.data);
+    expect(await probe(blob)).toMatchObject({ format: 'webp', width: 40, height: 30 });
+  });
+
+  it('copies bytes that live in shared memory, which a Blob cannot hold', async () => {
+    const png = await toPng(photoLike(40, 30));
+    const shared = new Uint8Array(new SharedArrayBuffer(png.length));
+    shared.set(png);
+    const blob = toBlob({ data: shared, mimeType: 'image/png' });
+    expect(new Uint8Array(await blob.arrayBuffer())).toEqual(png);
   });
 });

@@ -52,20 +52,19 @@ const result = await pool.compress(uploadedBytes, { maxWidth: 1920, maxPixels: 2
 ### 浏览器
 
 ```ts
+import { toBlob } from 'tinywebp';
 import { createWorkerPool } from 'tinywebp/worker';
 
 const pool = createWorkerPool();
 
 const result = await pool.compress(file); // File 就是 Blob
-const blob = new Blob([result.data], { type: result.mimeType });
+const blob = toBlob(result); // 带正确的 MIME 类型，可用于预览、下载或上传
 ```
 
-已在 Vite 8 下验证开发模式和生产构建，配置只需要一项：
+`toBlob` 在 Node 中同样可用。不要自己写 `new Blob([result.data])`：运行没问题，但在新版 TypeScript 下通不过类型检查。
 
-```ts
-// vite.config.ts
-export default defineConfig({ worker: { format: 'es' } });
-```
+已在 Vite 8 下验证开发模式和生产构建，无需任何配置。较旧的 Vite 如果在打包 Worker 时报代码分割相关的错误，
+可在配置里加上 `worker: { format: 'es' }`（旧版本未逐一验证）。
 
 完整示例见 [`examples/browser`](examples/browser)（`pnpm install --ignore-workspace && pnpm dev`）。
 

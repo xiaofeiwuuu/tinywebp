@@ -6,6 +6,7 @@ import {
   compress,
   probe,
   TinyWebpError,
+  toBlob,
   type CompressOptions,
   type CompressResult,
 } from 'tinywebp';
@@ -41,9 +42,7 @@ async function draw(type: string, width = 320, height = 240): Promise<Uint8Array
 
 /** What a browser makes of the bytes: proof that the output is a real image. */
 async function decodedSize(result: CompressResult): Promise<string> {
-  const bitmap = await createImageBitmap(
-    new Blob([result.data as BlobPart], { type: result.mimeType }),
-  );
+  const bitmap = await createImageBitmap(toBlob(result));
   return `${bitmap.width}x${bitmap.height}`;
 }
 
