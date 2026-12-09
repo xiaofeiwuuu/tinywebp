@@ -166,9 +166,11 @@ export function createWorkerPool(
     async compress(input, options = {}) {
       const { signal, ...rest } = options;
       const transferable: TransferableOptions = rest;
-      // Snapshot the input now: the caller may reuse its buffer while the task
-      // waits in the queue, and a view must not drag its whole buffer along.
-      const bytes = (await toBytes(input)).slice();
+      // Copy the input now: the caller may reuse its buffer while the task
+      // waits in the queue, and the copy is what gets transferred to the
+      // worker. Not `.slice()`: on a Node Buffer that returns a view of the
+      // same memory, and transferring it would empty the caller's Buffer.
+      const bytes = new Uint8Array(await toBytes(input));
       // Checked after the await so an abort or terminate during it is not lost.
       if (terminated) throw new TinyWebpError('ABORTED', 'The worker pool has been terminated');
       if (signal?.aborted) throw aborted(signal);

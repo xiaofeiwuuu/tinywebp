@@ -223,6 +223,23 @@ describe('worker pool', () => {
     expect(workers[0].transfers[1]).toEqual([sent.buffer]);
   });
 
+  it("copies a Node Buffer instead of transferring the caller's memory", async () => {
+    // Buffer.prototype.slice returns a view, unlike Uint8Array.prototype.slice.
+    const { pool, workers } = setup({ size: 1 });
+    const large = Buffer.alloc(64 * 1024, 7); // owns its ArrayBuffer
+    const small = Buffer.from([1, 2, 3]); // lives in Node's shared Buffer pool
+    void pool.compress(large);
+    void pool.compress(small);
+    await flush();
+    workers[0].finish();
+    await flush();
+    const [first, second] = workers[0].requests;
+    expect(first.bytes.buffer).not.toBe(large.buffer);
+    expect(second.bytes.buffer).not.toBe(small.buffer);
+    expect(second.bytes.buffer.byteLength).toBe(3);
+    expect([...second.bytes]).toEqual([1, 2, 3]);
+  });
+
   it('reports a worker that cannot be started and keeps serving', async () => {
     let attempts = 0;
     const worker = new FakeWorker();

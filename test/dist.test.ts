@@ -27,6 +27,19 @@ describe('built package', () => {
     }
   });
 
+  it('leaves a Node Buffer input intact after a worker compresses it', async () => {
+    const buffer = Buffer.from(await toPng(photoLike(200, 150)));
+    const before = Buffer.from(buffer);
+    const pool = createWorkerPool({ size: 1 });
+    try {
+      const result = await pool.compress(buffer, { format: 'webp' });
+      expect(result.format).toBe('webp');
+      expect(buffer.equals(before)).toBe(true);
+    } finally {
+      pool.terminate();
+    }
+  });
+
   it('carries typed errors across the thread boundary', async () => {
     const pool = createWorkerPool({ size: 1 });
     try {

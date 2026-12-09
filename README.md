@@ -11,11 +11,10 @@
 
 ## 安装
 
-本包尚未发布到 npm，在项目里可以直接引用本地目录、tarball 或 git 仓库：
-
 ```bash
-pnpm add ../tinywebp            # 本地目录（需先在 tinywebp 里执行 pnpm build）
-pnpm add ./tinywebp-0.1.0.tgz   # pnpm pack 产出的 tarball
+pnpm add tinywebp
+# 或直接用 git 仓库（安装时自动构建）
+pnpm add git+https://github.com/xiaofeiwuuu/tinywebp.git
 ```
 
 要求 Node ≥ 20.6，仅提供 ESM。
@@ -187,6 +186,9 @@ pnpm check        # 类型检查 + ESLint + Prettier + 构建 + 测试
 pnpm test         # 构建后运行测试（部分用例针对 dist 和真实 worker 线程）
 pnpm format       # 按 Prettier 格式化
 ```
+
+发布：修改 `package.json` 的 `version` 并推送到 `main`。CI 先在 Node 20 / 22 上跑 `pnpm check`，
+通过后若该版本号在 npm 上还不存在，就自动发布并打上 `v<version>` 标签（需要仓库密钥 `NPM_TOKEN`）。
 
 目录结构：
 
