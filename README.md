@@ -86,8 +86,10 @@ export default defineConfig({ worker: { format: 'es' } });
 | `effort`     | `'balanced'`      | 编码器的速度档位。`'fast'`：JPEG 快约 25%、大约 4%，WebP 快约一倍，PNG 快约 20%；`'best'`：再小 2–4%，慢 20–40%（PNG 约 2.5 倍）。不影响画质目标 |
 | `signal`     | —                 | `AbortSignal`。直接调用时在阶段之间生效；在 Worker 池中会立即终止 Worker                                                                         |
 
-`createWorkerPool({ size, timeoutMs })`：`size` 是最大 Worker 数（Node 默认为空闲核数、最多 4；浏览器默认 2），
+`createWorkerPool({ size, timeoutMs, maxQueue })`：`size` 是最大 Worker 数（Node 默认为空闲核数、最多 4；浏览器默认 2），
 `timeoutMs` 是单张图片的时间上限（毫秒，从 Worker 开始处理算起），超时后终止并替换该 Worker；不传或传 `Infinity` 表示不限时。
+`maxQueue` 是允许排队等待的图片数：每张排队的图片都占着一份输入的副本，批量提交大量图片时不设上限会占用大量内存。
+队列满时 `pool.compress()` 以 `QUEUE_FULL` 拒绝（此时不会复制输入），调用方可以稍后重试；默认不限制。
 调用 `pool.compress()` 时输入和选项都会被立即复制，返回后可以马上复用自己的缓冲区和数组。直接调用 `compress()` 不复制输入，
 在返回的 Promise 结束之前不要修改它。
 
@@ -117,11 +119,11 @@ type CompressWarning = 'TARGET_NOT_REACHED' | 'BIT_DEPTH_REDUCED' | 'ORIGINAL_RE
 
 `warnings` 描述的是**最终返回的那个文件**，而不是被丢弃的候选结果：
 
-| 警告                 | 含义                                                                                                                 |
-| -------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `TARGET_NOT_REACHED` | 质量已用到搜索上限 95，`searchScore` 仍低于 `targetSsim`。用到 95 但达标不算                                         |
-| `BIT_DEPTH_REDUCED`  | 16 位 PNG 被降到了每通道 8 位                                                                                        |
-| `ORIGINAL_RETURNED`  | 重新编码没有变小，原样返回了输入。此时显式指定的 `quality` / `colors` 未生效，文件原有的元数据也保留着。只会单独出现 |
+| 警告                 | 含义                                                                                                                                             |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `TARGET_NOT_REACHED` | 搜索范围（质量 60–95）内没有任何一档的得分达到 `targetSsim`。返回的是得分最接近目标的那一档，通常是 95；得分随质量几乎不变的图片可能是更低的一档 |
+| `BIT_DEPTH_REDUCED`  | 16 位 PNG 被降到了每通道 8 位                                                                                                                    |
+| `ORIGINAL_RETURNED`  | 重新编码没有变小，原样返回了输入。此时显式指定的 `quality` / `colors` 未生效，文件原有的元数据也保留着。只会单独出现                             |
 
 `searchScore` 是搜索过程中的**试压得分**，不是对成品的实测：大图只在抽样区块上计算，使用试压的编码参数，
 并且是“亮度 SSIM 与色差”的综合分，不是纯 SSIM。只有返回的是按自动质量编码的 JPEG / WebP 时才有；
@@ -150,6 +152,7 @@ if (result.warnings.includes('TARGET_NOT_REACHED')) {
 | `CODEC_LOAD_FAILED`     | 编解码器（WASM）加载失败，例如网络中断；下次调用会重新加载         |
 | `ENCODE_FAILED`         | 编码器内部出错                                                     |
 | `TIMEOUT`               | 超过 Worker 池的 `timeoutMs`                                       |
+| `QUEUE_FULL`            | Worker 池的等待队列已达到 `maxQueue`                               |
 | `ABORTED`               | 被 `signal` 取消，或 Worker 池已终止                               |
 | `WORKER_ERROR`          | Worker 崩溃                                                        |
 
@@ -216,10 +219,11 @@ Apple M2、Node 22、默认参数，与 TinyPNG 接口及常用命令行工具�
 pnpm install
 pnpm check        # 类型检查 + ESLint + Prettier + 构建 + 测试
 pnpm test         # 构建后运行测试（部分用例针对 dist 和真实 worker 线程）
+pnpm test:browser # 用 Vite 打包后在无界面 Chrome 中运行（需要本机装有 Chrome，或设置 CHROME_PATH）
 pnpm format       # 按 Prettier 格式化
 ```
 
-发布：修改 `package.json` 的 `version` 并推送到 `main`。CI 先在 Node 20 / 22 上跑 `pnpm check`，
+发布：修改 `package.json` 的 `version` 并推送到 `main`。CI 先在 Node 20 / 22 上跑 `pnpm check`，并在无界面 Chrome 里跑浏览器测试，
 通过后若该版本号在 npm 上还不存在，就自动发布并打上 `v<version>` 标签（需要仓库密钥 `NPM_TOKEN`）。
 
 目录结构：

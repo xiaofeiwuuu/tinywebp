@@ -22,6 +22,13 @@ export interface WorkerPoolOptions {
    * the image up. On expiry the worker is terminated and replaced.
    */
   timeoutMs?: number;
+  /**
+   * Most images allowed to wait for a free worker. Each waiting image holds a
+   * copy of its input, so an unbounded queue is unbounded memory. Once the
+   * queue is full, `compress` rejects with `QUEUE_FULL` before copying
+   * anything; `0` means never wait. Default: no limit.
+   */
+  maxQueue?: number;
 }
 
 export interface WorkerPool {
@@ -70,6 +77,18 @@ function resolveTimeout(timeoutMs: number | undefined): number | undefined {
   return Math.min(timeoutMs, MAX_TIMER_MS);
 }
 
+/** `Infinity` means no limit. */
+function resolveMaxQueue(maxQueue: number | undefined): number {
+  if (maxQueue === undefined || maxQueue === Infinity) return Infinity;
+  if (!Number.isInteger(maxQueue) || maxQueue < 0) {
+    throw new TinyWebpError(
+      'INVALID_OPTIONS',
+      `\`maxQueue\` must be a non-negative integer, got ${String(maxQueue)}`,
+    );
+  }
+  return maxQueue;
+}
+
 export function createWorkerPool(
   spawn: () => WorkerHandle,
   defaultSize: number,
@@ -78,6 +97,7 @@ export function createWorkerPool(
   const requested = options.size ?? defaultSize;
   const size = Number.isFinite(requested) ? Math.max(1, Math.floor(requested)) : defaultSize;
   const timeoutMs = resolveTimeout(options.timeoutMs);
+  const maxQueue = resolveMaxQueue(options.maxQueue);
   const slots: Slot[] = [];
   const queue: Task[] = [];
   let nextId = 1;
@@ -177,8 +197,22 @@ export function createWorkerPool(
     }
   }
 
+  /** Refuses a task that would have to wait in an already full queue. */
+  const requireRoom = (): void => {
+    const canStartNow = slots.length < size || slots.some((slot) => !slot.task);
+    if (!canStartNow && queue.length >= maxQueue) {
+      throw new TinyWebpError(
+        'QUEUE_FULL',
+        `All ${size} workers are busy and ${queue.length} images are already waiting`,
+      );
+    }
+  };
+
   return {
     async compress(input, options = {}) {
+      if (terminated) throw new TinyWebpError('ABORTED', 'The worker pool has been terminated');
+      // Before anything is copied: a full queue must not cost memory.
+      requireRoom();
       const { signal, ...rest } = options;
       // Options are captured now, like the input bytes: a queued task must
       // not see an array (such as `background`) the caller changes later.
@@ -196,6 +230,8 @@ export function createWorkerPool(
       // A Blob is immutable, so reading it later is safe.
       const view = viewBytes(input);
       const bytes = view ? new Uint8Array(view) : await toBytes(input);
+      // Reading a Blob took a while; the queue may have filled up meanwhile.
+      if (!view && !terminated) requireRoom();
       // Checked after the await so an abort or terminate during it is not lost.
       if (terminated) throw new TinyWebpError('ABORTED', 'The worker pool has been terminated');
       if (signal?.aborted) throw aborted(signal);

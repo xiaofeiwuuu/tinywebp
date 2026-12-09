@@ -19,8 +19,9 @@ export interface CompressOptions {
    *   source stays above {@link CompressOptions.targetSsim}.
    * - `1`–`100`: encode once at exactly this quality.
    *
-   * The search stays within 60–95. If 95 still scores below the target, 95 is
-   * used and the result carries a `TARGET_NOT_REACHED` warning.
+   * The search stays within 60–95. If nothing in that range reaches the
+   * target, the quality that came closest is used and the result carries a
+   * `TARGET_NOT_REACHED` warning.
    *
    * Not growing the file comes first: when the source already has the output
    * format, is not resized, and the encode is no smaller, the original is
@@ -89,8 +90,9 @@ export interface CompressOptions {
 
 /**
  * Ways in which a result falls short of what was asked for.
- * - `TARGET_NOT_REACHED`: even the highest quality the search allows scored
- *   below `targetSsim` (see `searchScore`).
+ * - `TARGET_NOT_REACHED`: no quality the search tried reached `targetSsim`.
+ *   The closest one is used (see `searchScore`): normally the highest, 95,
+ *   but a lower one when it scored at least as well.
  * - `BIT_DEPTH_REDUCED`: a 16-bit PNG was reduced to 8 bits per sample.
  * - `ORIGINAL_RETURNED`: the input bytes are returned unchanged because
  *   re-encoding did not make them smaller. Explicit `quality` / `colors` were

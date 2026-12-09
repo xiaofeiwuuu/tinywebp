@@ -7,6 +7,7 @@ export type TinyWebpErrorCode =
   | 'CODEC_LOAD_FAILED'
   | 'ENCODE_FAILED'
   | 'TIMEOUT'
+  | 'QUEUE_FULL'
   | 'ABORTED'
   | 'WORKER_ERROR';
 

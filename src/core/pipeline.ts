@@ -211,49 +211,68 @@ interface SearchResult {
   data?: Uint8Array;
 }
 
+/** The part of the options the quality search reads. */
+type SearchOptions = Pick<ResolvedOptions, 'targetSsim' | 'signal'>;
+
 /**
  * Binary-searches the lowest quality whose round-tripped score stays at or
- * above `targetSsim`, measured on a sample of the image. When even the highest
- * quality falls short, that quality is returned with the score it reached.
+ * above `targetSsim`, measured on a sample of the image.
+ *
+ * A binary search assumes the score rises with quality. It mostly does, but
+ * neighbouring qualities can swap by a hair, and on an image whose score
+ * barely moves the search can then walk all the way up without a pass. So
+ * when nothing passed, the answer is not blindly the top quality but the
+ * trial that came closest, the cheapest one if several tie: a higher quality
+ * is never returned when a lower one that was tried scored at least as well.
  *
  * `trialIsFinal` says the trial encoder settings equal the final ones; when
  * the sample is also the whole image, the winning trial is the answer and the
  * final encode is skipped.
  */
-async function searchQuality(
+export async function searchQuality(
   image: RawImage,
-  o: ResolvedOptions,
+  o: SearchOptions,
   trialIsFinal: boolean,
   trial: (sample: RawImage, quality: number) => Promise<Trial>,
 ): Promise<SearchResult> {
   const { image: sample, scale } = sampleForSearch(image);
   const score = createScorer(downscale(sample, scale));
   const reusable = trialIsFinal && sample === image;
+  /** The failed trial that scored highest, the lowest quality among equals. */
+  let closest: SearchResult | undefined;
   const attempt = async (quality: number): Promise<SearchResult> => {
+    throwIfAborted(o.signal);
     const { bytes, decoded } = await trial(sample, quality);
     const result: SearchResult = { quality, score: score(downscale(decoded, scale)) };
     if (reusable) result.data = bytes;
+    if (
+      result.score < o.targetSsim &&
+      (!closest ||
+        result.score > closest.score ||
+        (result.score === closest.score && quality < closest.quality))
+    ) {
+      closest = result;
+    }
     return result;
   };
 
   let low = MIN_QUALITY;
   let high = MAX_QUALITY;
-  let best: SearchResult | undefined;
+  let passed: SearchResult | undefined;
   while (low < high) {
-    throwIfAborted(o.signal);
     const tried = await attempt((low + high) >> 1);
     if (tried.score >= o.targetSsim) {
       high = tried.quality;
-      best = tried;
+      passed = tried;
     } else {
       low = tried.quality + 1;
     }
   }
-  // Every quality the search can end on has been tried, except the top one
-  // when everything below it fell short.
-  if (best?.quality === low) return best;
-  throwIfAborted(o.signal);
-  return attempt(low);
+  // Each pass lowers `high` onto itself, so the last pass is where the search
+  // ends. Without one it ends on the top quality, which is still untried.
+  if (passed) return passed;
+  const top = await attempt(low);
+  return top.score >= o.targetSsim ? top : (closest ?? top);
 }
 
 function withSearchScore(encoded: Encoded, found: SearchResult | undefined): Encoded {

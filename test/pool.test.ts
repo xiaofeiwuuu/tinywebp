@@ -288,6 +288,52 @@ describe('worker pool', () => {
     expect(await next).toBe('resolved');
   });
 
+  it('refuses work beyond maxQueue without copying it, and recovers', async () => {
+    const { pool, workers } = setup({ size: 1, maxQueue: 1 });
+    const running = codeOf(pool.compress(INPUT));
+    const waiting = codeOf(pool.compress(INPUT));
+    const view = vi.spyOn(ArrayBuffer, 'isView');
+    expect(await codeOf(pool.compress(INPUT))).toBe('QUEUE_FULL');
+    expect(view).not.toHaveBeenCalled(); // rejected before the input was looked at
+    view.mockRestore();
+    await flush();
+    workers[0].finish();
+    expect(await running).toBe('resolved');
+    // One finished, so one place in the queue is free again.
+    const next = codeOf(pool.compress(INPUT));
+    await flush();
+    workers[0].finish();
+    await flush();
+    workers[0].finish();
+    expect(await waiting).toBe('resolved');
+    expect(await next).toBe('resolved');
+  });
+
+  it('never queues with maxQueue 0, but still fills every worker', async () => {
+    const { pool, workers } = setup({ size: 2, maxQueue: 0 });
+    const first = codeOf(pool.compress(INPUT));
+    const second = codeOf(pool.compress(INPUT));
+    expect(await codeOf(pool.compress(INPUT))).toBe('QUEUE_FULL');
+    await flush();
+    expect(workers).toHaveLength(2);
+    workers[0].finish();
+    workers[1].finish();
+    expect([await first, await second]).toEqual(['resolved', 'resolved']);
+  });
+
+  it('counts a Blob that finished reading after the queue filled up', async () => {
+    const { pool } = setup({ size: 1, maxQueue: 1 });
+    void pool.compress(INPUT).catch(() => undefined);
+    const blob = codeOf(pool.compress(new Blob([INPUT]))); // admitted, still reading
+    void pool.compress(INPUT).catch(() => undefined); // takes the one waiting place
+    expect(await blob).toBe('QUEUE_FULL');
+    pool.terminate();
+  });
+
+  it.each([-1, 1.5, NaN, '3' as unknown as number])('rejects maxQueue %s', (maxQueue) => {
+    expect(() => setup({ maxQueue })).toThrow(TinyWebpError);
+  });
+
   it('reports a worker that cannot be started and keeps serving', async () => {
     let attempts = 0;
     const worker = new FakeWorker();

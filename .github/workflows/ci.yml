@@ -26,10 +26,23 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
 
+  # The built package, bundled by Vite and run in headless Chrome.
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:browser
+
   # Publishes whenever main carries a version that npm does not have yet:
   # bump "version" in package.json, push, and the release happens here.
   publish:
-    needs: check
+    needs: [check, browser]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -66,7 +79,7 @@ jobs:
         run: pnpm build
       - name: Publish to npm
         if: steps.version.outputs.publish == 'true'
-        # The check job already ran the full suite on this commit.
+        # The check and browser jobs already ran the full suite on this commit.
         run: npm publish --access public --provenance --ignore-scripts
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
