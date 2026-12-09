@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { compress, TinyWebpError } from 'tinywebp';
 import { createWorkerPool } from 'tinywebp/worker';
 
-import { photoLike, toPng } from './helpers.js';
+import { photoLike, png16, toJpeg, toPng } from './helpers.js';
 
 describe('built package', () => {
   it('compresses in worker threads with the same result as inline', async () => {
@@ -35,6 +35,48 @@ describe('built package', () => {
       const result = await pool.compress(buffer, { format: 'webp' });
       expect(result.format).toBe('webp');
       expect(buffer.equals(before)).toBe(true);
+    } finally {
+      pool.terminate();
+    }
+  });
+
+  it('compresses what was passed in, even if the caller reuses the buffer at once', async () => {
+    const buffer = Buffer.from(await toPng(photoLike(64, 64)));
+    const pool = createWorkerPool({ size: 1 });
+    try {
+      const pending = pool.compress(buffer, { format: 'webp' });
+      buffer.fill(0);
+      expect((await pending).format).toBe('webp');
+    } finally {
+      pool.terminate();
+    }
+  });
+
+  it('reports the same searchScore and warnings from a worker as inline', async () => {
+    const jpeg = await toJpeg(photoLike(160, 120), 30);
+    const png = await toPng(photoLike(160, 120));
+    const cases: [Uint8Array, Parameters<typeof compress>[1]][] = [
+      [png, { format: 'webp' }],
+      [png, { format: 'jpeg', targetSsim: 1 }],
+      [png, { format: 'webp', quality: 80 }],
+      [jpeg, { targetSsim: 1 }],
+      [await png16(90, 60), { format: 'webp', lossless: true }],
+    ];
+    const pool = createWorkerPool({ size: 2 });
+    try {
+      const seen = new Set<string>();
+      for (const [input, options] of cases) {
+        const inline = await compress(input, options);
+        const pooled = await pool.compress(input, options);
+        expect(pooled.warnings).toEqual(inline.warnings);
+        expect(pooled.searchScore).toBe(inline.searchScore);
+        expect('searchScore' in pooled).toBe('searchScore' in inline);
+        expect(pooled.data).toEqual(inline.data);
+        seen.add(inline.warnings.join('+') || 'none');
+      }
+      expect([...seen].sort()).toEqual(
+        ['BIT_DEPTH_REDUCED', 'ORIGINAL_RETURNED', 'TARGET_NOT_REACHED', 'none'].sort(),
+      );
     } finally {
       pool.terminate();
     }

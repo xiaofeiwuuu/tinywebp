@@ -1,14 +1,16 @@
 import { createCodecs, type Codecs } from './codecs.js';
 import { TinyWebpError, throwIfAborted } from './errors.js';
-import { probeBytes } from './probe.js';
+import { headBytes, toBytes } from './input.js';
+import { applyOrientation } from './orient.js';
+import { pngDetails, probeBytes } from './probe.js';
 import { hasAtMostColors, quantize } from './quantize.js';
 import { boxDownscale } from './resize.js';
 import { downscale, sampleForSearch } from './sample.js';
 import { createScorer } from './score.js';
 import type {
-  CompressInput,
   CompressOptions,
   CompressResult,
+  CompressWarning,
   Compressor,
   ImageFormat,
   Platform,
@@ -25,6 +27,12 @@ const MIN_QUALITY = 60;
 const MAX_QUALITY = 95;
 /** Share of a downscale always left to the high-quality resampler. */
 const MIN_RESAMPLER_REDUCTION = 2;
+/** Below this many pixels the resampler alone is fast enough. */
+const PREFILTER_MIN_PIXELS = 1_000_000;
+/** Bytes of a Blob read to find its header; a JPEG's can sit behind large metadata. */
+const PROBE_HEAD_BYTES = 256 * 1024;
+/** Largest side each container can store. */
+const MAX_SIDE: Record<ImageFormat, number> = { png: 2 ** 31 - 1, jpeg: 65_535, webp: 16_383 };
 const DEFAULT_COLORS = 256;
 const DITHER_STRENGTH = 0.85;
 /**
@@ -76,6 +84,8 @@ interface Encoded {
   data: Uint8Array;
   lossless: boolean;
   quality?: number;
+  /** Fidelity the quality search measured for `quality`; absent without a search. */
+  searchScore?: number;
 }
 
 const invalidOption = (message: string): TinyWebpError =>
@@ -138,15 +148,6 @@ function resolveOptions(options: CompressOptions, sourceFormat: ImageFormat): Re
   };
 }
 
-export async function toBytes(input: CompressInput): Promise<Uint8Array> {
-  if (input instanceof Uint8Array) return input;
-  if (input instanceof ArrayBuffer) return new Uint8Array(input);
-  if (typeof Blob !== 'undefined' && input instanceof Blob) {
-    return new Uint8Array(await input.arrayBuffer());
-  }
-  throw invalidOption('Input must be a Uint8Array, ArrayBuffer or Blob');
-}
-
 function hasTransparency(image: RawImage): boolean {
   const { data } = image;
   for (let i = 3; i < data.length; i += 4) {
@@ -175,10 +176,13 @@ function fitWithin(
   maxWidth: number,
   maxHeight: number,
 ): { width: number; height: number } {
-  const scale = Math.min(1, maxWidth / width, maxHeight / height);
+  // Limits are whole pixels: a fractional one must not be rounded past.
+  const widthLimit = Math.max(1, Math.floor(maxWidth));
+  const heightLimit = Math.max(1, Math.floor(maxHeight));
+  const scale = Math.min(1, widthLimit / width, heightLimit / height);
   return {
-    width: Math.max(1, Math.round(width * scale)),
-    height: Math.max(1, Math.round(height * scale)),
+    width: Math.min(widthLimit, Math.max(1, Math.round(width * scale))),
+    height: Math.min(heightLimit, Math.max(1, Math.round(height * scale))),
   };
 }
 
@@ -196,13 +200,16 @@ interface Trial {
 
 interface SearchResult {
   quality: number;
+  /** What the trial at `quality` scored on the sample. */
+  score: number;
   /** The finished encode, when a trial already produced exactly the final file. */
   data?: Uint8Array;
 }
 
 /**
  * Binary-searches the lowest quality whose round-tripped score stays at or
- * above `targetSsim`, measured on a sample of the image.
+ * above `targetSsim`, measured on a sample of the image. When even the highest
+ * quality falls short, that quality is returned with the score it reached.
  *
  * `trialIsFinal` says the trial encoder settings equal the final ones; when
  * the sample is also the whole image, the winning trial is the answer and the
@@ -217,21 +224,36 @@ async function searchQuality(
   const { image: sample, scale } = sampleForSearch(image);
   const score = createScorer(downscale(sample, scale));
   const reusable = trialIsFinal && sample === image;
+  const attempt = async (quality: number): Promise<SearchResult> => {
+    const { bytes, decoded } = await trial(sample, quality);
+    const result: SearchResult = { quality, score: score(downscale(decoded, scale)) };
+    if (reusable) result.data = bytes;
+    return result;
+  };
+
   let low = MIN_QUALITY;
   let high = MAX_QUALITY;
-  let passed: { quality: number; bytes: Uint8Array } | undefined;
+  let best: SearchResult | undefined;
   while (low < high) {
     throwIfAborted(o.signal);
-    const quality = (low + high) >> 1;
-    const { bytes, decoded } = await trial(sample, quality);
-    if (score(downscale(decoded, scale)) >= o.targetSsim) {
-      high = quality;
-      if (reusable) passed = { quality, bytes };
+    const tried = await attempt((low + high) >> 1);
+    if (tried.score >= o.targetSsim) {
+      high = tried.quality;
+      best = tried;
     } else {
-      low = quality + 1;
+      low = tried.quality + 1;
     }
   }
-  return passed?.quality === low ? { quality: low, data: passed.bytes } : { quality: low };
+  // Every quality the search can end on has been tried, except the top one
+  // when everything below it fell short.
+  if (best?.quality === low) return best;
+  throwIfAborted(o.signal);
+  return attempt(low);
+}
+
+function withSearchScore(encoded: Encoded, found: SearchResult | undefined): Encoded {
+  if (found) encoded.searchScore = found.score;
+  return encoded;
 }
 
 async function encodeJpeg(
@@ -255,7 +277,7 @@ async function encodeJpeg(
   }
   const quality = found?.quality ?? (o.quality as number);
   const data = found?.data ?? (await codecs.encodeJpeg(opaque, { quality, mode, thorough }));
-  return { data, lossless: false, quality };
+  return withSearchScore({ data, lossless: false, quality }, found);
 }
 
 async function encodeWebp(codecs: Codecs, image: RawImage, o: ResolvedOptions): Promise<Encoded> {
@@ -275,7 +297,7 @@ async function encodeWebp(codecs: Codecs, image: RawImage, o: ResolvedOptions): 
   const quality = found?.quality ?? (o.quality as number);
   const data =
     found?.data ?? (await codecs.encodeWebp(image, { quality, lossless: false, method }));
-  return { data, lossless: false, quality };
+  return withSearchScore({ data, lossless: false, quality }, found);
 }
 
 async function encodePng(codecs: Codecs, image: RawImage, o: ResolvedOptions): Promise<Encoded> {
@@ -314,7 +336,15 @@ export function createCompressor(platform: Platform): Compressor {
 
   return {
     async probe(input) {
-      return probeBytes(await toBytes(input));
+      const head = await headBytes(input, PROBE_HEAD_BYTES);
+      try {
+        return probeBytes(head);
+      } catch (error) {
+        // The header may lie beyond the part of a Blob that was read.
+        const all = await toBytes(input);
+        if (all.byteLength === head.byteLength) throw error;
+        return probeBytes(all);
+      }
     },
 
     async compress(input, options = {}) {
@@ -338,17 +368,27 @@ export function createCompressor(platform: Platform): Compressor {
 
       const sameFormat = o.format === info.format;
       const decodeFailed = (cause: unknown): TinyWebpError =>
-        new TinyWebpError('INVALID_IMAGE', `Failed to decode ${info.format} image`, { cause });
+        // A codec that could not be loaded says nothing about the image.
+        cause instanceof TinyWebpError
+          ? cause
+          : new TinyWebpError('INVALID_IMAGE', `Failed to decode ${info.format} image`, { cause });
+      const png = info.format === 'png' ? pngDetails(bytes) : undefined;
+      const orientation = png?.orientation ?? 1;
+      // As displayed: an orientation of 5–8 swaps the stored axes.
+      const turned = orientation >= 5;
+      const shownWidth = turned ? info.height : info.width;
+      const shownHeight = turned ? info.width : info.height;
 
       let encoded: Encoded;
-      let width = info.width;
-      let height = info.height;
+      let width = shownWidth;
+      let height = shownHeight;
       let resized = false;
-      // PNG carries no orientation, so its header dimensions are final.
-      const fitsAsIs =
-        info.format === 'png' && info.width <= o.maxWidth && info.height <= o.maxHeight;
+      let depthReduced = false;
+      // JPEG is excluded: its orientation is only known once decoded.
+      const fitsAsIs = png !== undefined && shownWidth <= o.maxWidth && shownHeight <= o.maxHeight;
       if (o.lossless && sameFormat && fitsAsIs) {
-        // Recompress the file itself so 16-bit PNGs stay 16-bit.
+        // Recompress the file itself: 16-bit samples stay 16-bit, and the
+        // file keeps the `eXIf` chunk that tells viewers how to turn it.
         try {
           const data = await codecs.optimisePng(bytes, o.effort.oxipngLevel);
           encoded = { data, lossless: true };
@@ -363,31 +403,67 @@ export function createCompressor(platform: Platform): Compressor {
           throw decodeFailed(cause);
         }
         throwIfAborted(o.signal);
+        // The output carries no metadata, so the turn goes into the pixels.
+        // (The JPEG decoder has already done the same.)
+        image = applyOrientation(image, orientation);
         // Decide on the decoded size: EXIF rotation may have swapped the axes
         // relative to the header.
         const fitted = fitWithin(image.width, image.height, o.maxWidth, o.maxHeight);
         resized = fitted.width !== image.width || fitted.height !== image.height;
         if (resized) {
-          // For big reductions, a cheap box filter goes part of the way and the
-          // Lanczos resampler still does the last 2× or more, which keeps the
-          // result within ~50 dB of Lanczos alone at a fraction of the time.
+          // For big reductions of big images, a cheap box filter goes part of
+          // the way and the Lanczos resampler still does the last 2× or more,
+          // which keeps the result within ~50 dB of Lanczos alone at a fraction
+          // of the time.
           const ratio = Math.min(image.width / fitted.width, image.height / fitted.height);
-          const factor = Math.floor(ratio / MIN_RESAMPLER_REDUCTION);
-          image = boxDownscale(image, factor);
+          if (image.width * image.height >= PREFILTER_MIN_PIXELS) {
+            image = boxDownscale(image, Math.floor(ratio / MIN_RESAMPLER_REDUCTION));
+          }
           if (image.width !== fitted.width || image.height !== fitted.height) {
             image = await codecs.resize(image, fitted.width, fitted.height);
           }
           throwIfAborted(o.signal);
         }
         ({ width, height } = image);
-        // JPEG has no alpha channel, so a JPEG source needs no transparency scan.
-        encoded = await encode(image, o, info.format === 'jpeg');
+        if (Math.max(width, height) > MAX_SIDE[o.format]) {
+          throw new TinyWebpError(
+            'IMAGE_TOO_LARGE',
+            `${o.format.toUpperCase()} cannot store an image ${width}×${height}: ` +
+              `each side is limited to ${MAX_SIDE[o.format]} pixels`,
+          );
+        }
+        try {
+          // JPEG has no alpha channel, so a JPEG source needs no transparency scan.
+          encoded = await encode(image, o, info.format === 'jpeg');
+        } catch (cause) {
+          if (cause instanceof TinyWebpError) throw cause;
+          throw new TinyWebpError('ENCODE_FAILED', `Failed to encode ${o.format} image`, { cause });
+        }
+        // The decoder delivers 8 bits per sample, so a 16-bit source has lost
+        // precision however exactly those 8 bits were then stored.
+        if (png?.bitDepth === 16) {
+          encoded.lossless = false;
+          depthReduced = true;
+        }
       }
       throwIfAborted(o.signal);
 
-      // Re-encoding an already well-compressed file can grow it; keep the original.
+      // Re-encoding an already well-compressed file can grow it. Not growing
+      // the file comes first: the original is kept even though that leaves an
+      // explicit `quality` or `colors` unapplied.
       const optimized = encoded.data.byteLength < bytes.byteLength || !sameFormat || resized;
       const data = optimized ? encoded.data : bytes;
+      // Warnings describe the file that is returned, never a discarded candidate.
+      const warnings: CompressWarning[] = [];
+      if (!optimized) {
+        warnings.push('ORIGINAL_RETURNED');
+      } else {
+        const { searchScore } = encoded;
+        if (searchScore !== undefined && searchScore < o.targetSsim) {
+          warnings.push('TARGET_NOT_REACHED');
+        }
+        if (depthReduced) warnings.push('BIT_DEPTH_REDUCED');
+      }
       const result: CompressResult = {
         data,
         format: o.format,
@@ -401,8 +477,10 @@ export function createCompressor(platform: Platform): Compressor {
         ratio: data.byteLength / bytes.byteLength,
         optimized,
         lossless: optimized ? encoded.lossless : true,
+        warnings,
       };
       if (optimized && encoded.quality !== undefined) result.quality = encoded.quality;
+      if (optimized && encoded.searchScore !== undefined) result.searchScore = encoded.searchScore;
       return result;
     },
   };

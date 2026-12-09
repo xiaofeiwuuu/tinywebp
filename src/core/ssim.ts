@@ -10,27 +10,43 @@ const C2 = (0.03 * 255) ** 2;
  */
 const WORST_SHARE = 0.25;
 
+/** Background that transparency is composited over when nothing else is asked. */
+export const MID_GREY = 128;
+
 /**
- * Luma plane with transparency composited over mid-grey, so that changes in
- * either colour or alpha show up as luma differences.
+ * Luma plane with transparency composited over a grey `background`, so that
+ * changes in either colour or alpha show up as luma differences.
  */
-export function toLuma(image: RawImage): Float32Array {
+export function toLuma(image: RawImage, background = MID_GREY): Float32Array {
   const { data } = image;
   const luma = new Float32Array(data.length >> 2);
   for (let i = 0, p = 0; i < data.length; i += 4, p++) {
     const alpha = data[i + 3] / 255;
     const y = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-    luma[p] = y * alpha + 128 * (1 - alpha);
+    luma[p] = y * alpha + background * (1 - alpha);
   }
   return luma;
 }
 
 /**
+ * Window origins along one axis: every {@link STEP} pixels, plus one flush
+ * with the far edge when the grid would otherwise leave pixels uncovered.
+ */
+function origins(size: number, window: number): number[] {
+  const last = size - window;
+  const result: number[] = [];
+  for (let position = 0; position <= last; position += STEP) result.push(position);
+  if (result[result.length - 1] !== last) result.push(last);
+  return result;
+}
+
+/**
  * Structural similarity of two equally sized images, 0–1 (1 = identical).
  *
- * Computed over 8×8 luma windows on a 4-pixel grid and pooled as the mean of
- * the worst {@link WORST_SHARE} of windows, so the score tracks the most
- * visibly degraded regions rather than the image-wide average.
+ * Computed over 8×8 luma windows on a 4-pixel grid that reaches every edge,
+ * and pooled as the mean of the worst {@link WORST_SHARE} of windows, so the
+ * score tracks the most visibly degraded regions rather than the image-wide
+ * average.
  */
 export function ssim(reference: RawImage, candidate: RawImage): number {
   const { width, height } = reference;
@@ -46,12 +62,12 @@ export function lumaSsim(a: Float32Array, b: Float32Array, width: number, height
   const windowHeight = Math.min(WINDOW, height);
   const samples = windowWidth * windowHeight;
 
-  const columns = Math.floor((width - windowWidth) / STEP) + 1;
-  const rows = Math.floor((height - windowHeight) / STEP) + 1;
-  const scores = new Float32Array(columns * rows);
+  const columns = origins(width, windowWidth);
+  const rows = origins(height, windowHeight);
+  const scores = new Float32Array(columns.length * rows.length);
   let windows = 0;
-  for (let y = 0; y + windowHeight <= height; y += STEP) {
-    for (let x = 0; x + windowWidth <= width; x += STEP) {
+  for (const y of rows) {
+    for (const x of columns) {
       let sumA = 0;
       let sumB = 0;
       let sumAA = 0;

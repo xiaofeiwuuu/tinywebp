@@ -1,5 +1,5 @@
 import { TinyWebpError } from './errors.js';
-import { toBytes } from './pipeline.js';
+import { toBytes, viewBytes } from './input.js';
 import type { TransferableOptions, WorkerRequest, WorkerResponse } from './protocol.js';
 import type { CompressInput, CompressOptions, CompressResult } from './types.js';
 
@@ -55,6 +55,21 @@ interface Slot {
 const aborted = (signal: AbortSignal | undefined): TinyWebpError =>
   new TinyWebpError('ABORTED', 'Compression was aborted', { cause: signal?.reason });
 
+/** Longest delay a timer accepts; anything above it fires almost at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** `undefined` means no time limit. */
+function resolveTimeout(timeoutMs: number | undefined): number | undefined {
+  if (timeoutMs === undefined || timeoutMs === Infinity) return undefined;
+  if (typeof timeoutMs !== 'number' || !(timeoutMs > 0)) {
+    throw new TinyWebpError(
+      'INVALID_OPTIONS',
+      `\`timeoutMs\` must be a positive number, got ${String(timeoutMs)}`,
+    );
+  }
+  return Math.min(timeoutMs, MAX_TIMER_MS);
+}
+
 export function createWorkerPool(
   spawn: () => WorkerHandle,
   defaultSize: number,
@@ -62,7 +77,7 @@ export function createWorkerPool(
 ): WorkerPool {
   const requested = options.size ?? defaultSize;
   const size = Number.isFinite(requested) ? Math.max(1, Math.floor(requested)) : defaultSize;
-  const { timeoutMs } = options;
+  const timeoutMs = resolveTimeout(options.timeoutMs);
   const slots: Slot[] = [];
   const queue: Task[] = [];
   let nextId = 1;
@@ -166,11 +181,14 @@ export function createWorkerPool(
     async compress(input, options = {}) {
       const { signal, ...rest } = options;
       const transferable: TransferableOptions = rest;
-      // Copy the input now: the caller may reuse its buffer while the task
-      // waits in the queue, and the copy is what gets transferred to the
-      // worker. Not `.slice()`: on a Node Buffer that returns a view of the
-      // same memory, and transferring it would empty the caller's Buffer.
-      const bytes = new Uint8Array(await toBytes(input));
+      // Copy an in-memory input before the first `await`, while the caller
+      // is still blocked: from here on they may reuse their buffer, and the
+      // copy is what gets transferred to the worker. (`new Uint8Array(view)`,
+      // not `.slice()`: on a Node Buffer that returns a view of the same
+      // memory, and transferring it would empty the caller's Buffer.)
+      // A Blob is immutable, so reading it later is safe.
+      const view = viewBytes(input);
+      const bytes = view ? new Uint8Array(view) : await toBytes(input);
       // Checked after the await so an abort or terminate during it is not lost.
       if (terminated) throw new TinyWebpError('ABORTED', 'The worker pool has been terminated');
       if (signal?.aborted) throw aborted(signal);

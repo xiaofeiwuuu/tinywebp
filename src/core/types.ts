@@ -19,6 +19,14 @@ export interface CompressOptions {
    *   source stays above {@link CompressOptions.targetSsim}.
    * - `1`–`100`: encode once at exactly this quality.
    *
+   * The search stays within 60–95. If 95 still scores below the target, 95 is
+   * used and the result carries a `TARGET_NOT_REACHED` warning.
+   *
+   * Not growing the file comes first: when the source already has the output
+   * format, is not resized, and the encode is no smaller, the original is
+   * returned unchanged (so a fixed quality was not applied) and flagged
+   * `ORIGINAL_RETURNED`.
+   *
    * Ignored for PNG output, which is controlled by `colors`.
    */
   quality?: 'auto' | number;
@@ -39,7 +47,12 @@ export interface CompressOptions {
    *
    * When omitted, 256 colours are used and the result is checked: if a
    * palette visibly degrades the image, PNG output falls back to lossless.
-   * An explicit value is always honoured.
+   * An explicit value always quantizes, without that check.
+   *
+   * Not growing the file still comes first: when the source is already a PNG,
+   * is not resized, and the quantized file is no smaller, the original is
+   * returned unchanged (with more colours than asked for) and flagged
+   * `ORIGINAL_RETURNED`.
    */
   colors?: number;
   /**
@@ -74,6 +87,17 @@ export interface CompressOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * Ways in which a result falls short of what was asked for.
+ * - `TARGET_NOT_REACHED`: even the highest quality the search allows scored
+ *   below `targetSsim` (see `searchScore`).
+ * - `BIT_DEPTH_REDUCED`: a 16-bit PNG was reduced to 8 bits per sample.
+ * - `ORIGINAL_RETURNED`: the input bytes are returned unchanged because
+ *   re-encoding did not make them smaller. Explicit `quality` / `colors` were
+ *   therefore not applied and the file keeps its metadata.
+ */
+export type CompressWarning = 'TARGET_NOT_REACHED' | 'BIT_DEPTH_REDUCED' | 'ORIGINAL_RETURNED';
+
 export interface CompressResult {
   /** Encoded bytes. Equal to the input bytes when `optimized` is `false`. */
   data: Uint8Array;
@@ -95,8 +119,28 @@ export interface CompressResult {
   optimized: boolean;
   /** JPEG / WebP quality that was used, when lossy. */
   quality?: number;
-  /** Whether the output is pixel-exact relative to the (resized) source. */
+  /**
+   * Whether the output is pixel-exact relative to the (resized) source.
+   * `false` for a 16-bit PNG that was reduced to 8 bits.
+   */
   lossless: boolean;
+  /**
+   * Fidelity (0–1) the automatic quality search measured for `quality`.
+   *
+   * This is the search's own trial figure, not a measurement of the returned
+   * file: it is taken on a sample of large images, with the trial encoder
+   * settings, and combines luma SSIM with a colour term, so it is not a plain
+   * SSIM. Present only when the returned bytes are a JPEG or WebP encoded at
+   * an automatically chosen quality; absent for a fixed `quality`, lossless
+   * output, PNG output, and when the original is returned.
+   */
+  searchScore?: number;
+  /**
+   * What fell short of the request, for the bytes actually returned. Empty
+   * when nothing did. When the original is returned this is exactly
+   * `['ORIGINAL_RETURNED']`, whatever the discarded candidate was like.
+   */
+  warnings: readonly CompressWarning[];
 }
 
 export interface ImageInfo {

@@ -48,6 +48,25 @@ const hash = (key: number): number => Math.imul(key, 0x9e3779b1) >>> (32 - HASH_
 const pack = (r: number, g: number, b: number, a: number): number =>
   a < TRANSPARENT_BELOW ? 0 : ((a << 24) | (b << 16) | (g << 8) | r) >>> 0;
 
+/**
+ * Histogram key of a pixel at reduced precision (`channelMask` keeps the high
+ * bits of each channel).
+ *
+ * The alpha extremes keep buckets of their own at every precision: fully
+ * transparent pixels share key 0, fully opaque ones keep alpha byte 255, and
+ * translucent ones can collide with neither. Merging them with their
+ * translucent neighbours would hide from the palette builder that the image
+ * has exactly opaque or exactly transparent pixels to preserve.
+ */
+function bucketKey(r: number, g: number, b: number, a: number, channelMask: number): number {
+  if (a < TRANSPARENT_BELOW) return 0;
+  const rgb = ((b & channelMask) << 16) | ((g & channelMask) << 8) | (r & channelMask);
+  // A translucent alpha is at most 254, so its masked value is never 255, and
+  // `|| 1` keeps it off 0 (alpha byte 1 is otherwise unused: 1 < TRANSPARENT_BELOW).
+  const alpha = a === 255 ? 255 : a & channelMask || 1;
+  return ((alpha << 24) | rgb) >>> 0;
+}
+
 /** True when the image already fits in `limit` distinct RGBA values. */
 export function hasAtMostColors(image: RawImage, limit: number): boolean {
   const { data } = image;
@@ -75,7 +94,6 @@ interface Histogram {
  */
 function tryBuildHistogram(data: Uint8ClampedArray, bits: number): Histogram | undefined {
   const channelMask = (0xff << (8 - bits)) & 0xff;
-  const mask = (channelMask * 0x01010101) >>> 0;
   const tableMask = (1 << HASH_BITS) - 1;
   const slots = new Int32Array(1 << HASH_BITS).fill(-1);
   const keys = new Uint32Array(MAX_HISTOGRAM_ENTRIES);
@@ -85,7 +103,7 @@ function tryBuildHistogram(data: Uint8ClampedArray, bits: number): Histogram | u
 
   for (let i = 0; i < data.length; i += 4) {
     const a = data[i + 3];
-    const key = (pack(data[i], data[i + 1], data[i + 2], a) & mask) >>> 0;
+    const key = bucketKey(data[i], data[i + 1], data[i + 2], a, channelMask);
     let position = hash(key);
     let slot = slots[position];
     while (slot >= 0 && keys[slot] !== key) {

@@ -77,7 +77,7 @@ export default defineConfig({ worker: { format: 'es' } });
 | `quality`    | `'auto'`          | JPEG / WebP 质量。`'auto'` 按 `targetSsim` 搜索；`1`–`100` 则固定使用                                                                            |
 | `targetSsim` | `0.97`            | 自动搜索要达到的 SSIM（0–1），越高越保真、文件越大。长边超过约 4500 px 的大图按缩小后的观感评估                                                  |
 | `lossless`   | `false`           | 像素级无损，仅 PNG / WebP                                                                                                                        |
-| `colors`     | 256（带安全回退） | PNG 调色板大小（2–256）。不传时若量化明显损伤画质会自动改用无损；显式传值则始终量化                                                              |
+| `colors`     | 256（带安全回退） | PNG 调色板大小（2–256）。不传时若量化明显损伤画质会自动改用无损；显式传值则不做该检查、直接量化                                                  |
 | `dither`     | `false`           | PNG 误差扩散抖动。256 色下开启会让文件更大、保真度更低；颜色数很少或出现渐变色带时再开启                                                         |
 | `maxWidth`   | 不限制            | 等比缩小到该宽度以内，不会放大                                                                                                                   |
 | `maxHeight`  | 不限制            | 等比缩小到该高度以内，不会放大                                                                                                                   |
@@ -87,7 +87,9 @@ export default defineConfig({ worker: { format: 'es' } });
 | `signal`     | —                 | `AbortSignal`。直接调用时在阶段之间生效；在 Worker 池中会立即终止 Worker                                                                         |
 
 `createWorkerPool({ size, timeoutMs })`：`size` 是最大 Worker 数（Node 默认为空闲核数、最多 4；浏览器默认 2），
-`timeoutMs` 是单张图片的时间上限，超时后终止并替换该 Worker。
+`timeoutMs` 是单张图片的时间上限（毫秒，从 Worker 开始处理算起），超时后终止并替换该 Worker；不传或传 `Infinity` 表示不限时。
+调用 `pool.compress()` 时输入会被立即复制，返回后可以马上复用自己的缓冲区。直接调用 `compress()` 不复制输入，
+在返回的 Promise 结束之前不要修改它。
 
 ## 返回值
 
@@ -97,7 +99,7 @@ interface CompressResult {
   format: 'png' | 'jpeg' | 'webp';
   mimeType: string;
   extension: string; // 'png' | 'jpg' | 'webp'
-  width: number;
+  width: number; // 显示尺寸（已应用 EXIF 方向）
   height: number;
   originalFormat: 'png' | 'jpeg' | 'webp';
   originalSize: number;
@@ -105,7 +107,30 @@ interface CompressResult {
   ratio: number; // size / originalSize
   optimized: boolean; // false 表示压不动，原样返回了输入
   quality?: number; // 实际使用的 JPEG / WebP 质量
-  lossless: boolean;
+  lossless: boolean; // 输出是否与（缩放后的）源图逐像素一致；16 位 PNG 被降到 8 位时为 false
+  searchScore?: number; // 自动质量搜索对所选质量测得的保真度，见下
+  warnings: readonly CompressWarning[]; // 结果未完全满足要求时的原因，正常为 []
+}
+
+type CompressWarning = 'TARGET_NOT_REACHED' | 'BIT_DEPTH_REDUCED' | 'ORIGINAL_RETURNED';
+```
+
+`warnings` 描述的是**最终返回的那个文件**，而不是被丢弃的候选结果：
+
+| 警告                 | 含义                                                                                                                 |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `TARGET_NOT_REACHED` | 质量已用到搜索上限 95，`searchScore` 仍低于 `targetSsim`。用到 95 但达标不算                                         |
+| `BIT_DEPTH_REDUCED`  | 16 位 PNG 被降到了每通道 8 位                                                                                        |
+| `ORIGINAL_RETURNED`  | 重新编码没有变小，原样返回了输入。此时显式指定的 `quality` / `colors` 未生效，文件原有的元数据也保留着。只会单独出现 |
+
+`searchScore` 是搜索过程中的**试压得分**，不是对成品的实测：大图只在抽样区块上计算，使用试压的编码参数，
+并且是“亮度 SSIM 与色差”的综合分，不是纯 SSIM。只有返回的是按自动质量编码的 JPEG / WebP 时才有；
+固定 `quality`、无损、PNG 输出以及原样返回输入时都没有这个字段。
+
+```ts
+const result = await compress(file);
+if (result.warnings.includes('TARGET_NOT_REACHED')) {
+  // 这张图压不到目标画质：可以保留原图，或改用无损
 }
 ```
 
@@ -115,24 +140,31 @@ interface CompressResult {
 
 所有主动抛出的错误都是 `TinyWebpError`，按 `error.code` 判断：
 
-| code                    | 含义                                 |
-| ----------------------- | ------------------------------------ |
-| `UNSUPPORTED_FORMAT`    | 不是 PNG / JPEG / WebP               |
-| `UNSUPPORTED_ANIMATION` | 动图（APNG、动态 WebP）              |
-| `INVALID_IMAGE`         | 文件损坏或被截断                     |
-| `INVALID_OPTIONS`       | 选项不合法                           |
-| `IMAGE_TOO_LARGE`       | 超过 `maxPixels`                     |
-| `TIMEOUT`               | 超过 Worker 池的 `timeoutMs`         |
-| `ABORTED`               | 被 `signal` 取消，或 Worker 池已终止 |
-| `WORKER_ERROR`          | Worker 崩溃                          |
+| code                    | 含义                                                                 |
+| ----------------------- | -------------------------------------------------------------------- |
+| `UNSUPPORTED_FORMAT`    | 不是 PNG / JPEG / WebP                                               |
+| `UNSUPPORTED_ANIMATION` | 动图（APNG、动态 WebP）                                              |
+| `INVALID_IMAGE`         | 文件损坏或被截断                                                     |
+| `INVALID_OPTIONS`       | 选项不合法                                                           |
+| `IMAGE_TOO_LARGE`       | 超过 `maxPixels`，或边长超过输出格式的上限（WebP 16383、JPEG 65535） |
+| `CODEC_LOAD_FAILED`     | 编解码器（WASM）加载失败，例如网络中断；下次调用会重新加载           |
+| `ENCODE_FAILED`         | 编码器内部出错                                                       |
+| `TIMEOUT`               | 超过 Worker 池的 `timeoutMs`                                         |
+| `ABORTED`               | 被 `signal` 取消，或 Worker 池已终止                                 |
+| `WORKER_ERROR`          | Worker 崩溃                                                          |
 
 ## 行为说明与已知限制
 
-- **元数据全部移除**（EXIF、ICC、XMP）。JPEG 的 EXIF 方向会先应用到像素上，图片不会转向。
+- **元数据**：重新编码的输出不带任何元数据（EXIF、ICC、XMP、文本注释）。EXIF 方向（JPEG 和 PNG 的 `eXIf`）
+  会先应用到像素上，图片不会转向。有两种情况文件中原有的元数据会保留：`lossless: true` 且不改格式、不缩放的 PNG
+  （直接对原文件做无损重压）；以及压不小时原样返回的输入。
   ICC 色彩配置不做转换：广色域（如 Display P3）图片压缩后颜色会按 sRGB 解释，可能略有偏差。
-- **压不小就返回原图**：同格式、未缩放且结果不比原文件小时，返回原始字节，`optimized` 为 `false`。
-- **画质评估**：分数取“亮度 SSIM”和“整体色差”中较低的一个。色差项只衡量大面积偏色、褪色和调色板误差，不衡量色度抽样造成的边缘细微溢色。自动搜索的质量不低于 60。
-- **不支持**：动图、GIF、AVIF、HEIC；16 位 PNG 在有损模式下按 8 位处理。
+- **压不小就返回原图，且优先于显式参数**：同格式、未缩放且结果不比原文件小时，返回原始字节，`optimized` 为 `false`，
+  `warnings` 为 `['ORIGINAL_RETURNED']`。“不让文件变大”优先于 `quality` 和 `colors`：例如对一张 4 色 PNG 指定 `colors: 2`，
+  如果量化后的文件没有更小，返回的仍是 4 色原图。需要强制应用参数时，可以换一种输出格式或加上缩放。
+- **画质评估**：分数取“亮度 SSIM”和“整体色差”中较低的一个；带透明度的图片分别垫在黑底和白底上评估，取较差的结果。色差项只衡量大面积偏色、褪色和调色板误差，不衡量色度抽样造成的边缘细微溢色。自动搜索的质量不低于 60。
+- **抽样评估**：超过 150 万像素的图片只抽取均匀分布的若干区块来搜索质量，细节集中在少数区域的大图，实际画质可能低于目标。
+- **不支持**：动图、GIF、AVIF、HEIC。16 位 PNG 只有在 `lossless: true`、不改格式、不缩放时保持 16 位，其余情况按 8 位处理。
 - 仅提供 ESM；CommonJS 项目需要 Node ≥ 22.12 的 `require(esm)` 或动态 `import()`。
 
 ## 实测数据
@@ -143,7 +175,7 @@ Apple M2、Node 22、默认参数，与 TinyPNG 接口及常用命令行工具�
 
 | 工具                      | 总体积  | 占原图 | PSNR  | SSIM   |
 | ------------------------- | ------- | ------ | ----- | ------ |
-| tinywebp                  | 23.3 MB | 9.5%   | 39.05 | 0.9704 |
+| tinywebp                  | 23.4 MB | 9.5%   | 39.15 | 0.9709 |
 | tinywebp → WebP           | 22.6 MB | 9.2%   | 39.62 | 0.9728 |
 | TinyPNG                   | 25.5 MB | 10.4%  | 38.79 | 0.9733 |
 | ImageMagick `-quality 80` | 48.6 MB | 19.8%  | 41.13 | 0.9809 |
@@ -161,7 +193,7 @@ Apple M2、Node 22、默认参数，与 TinyPNG 接口及常用命令行工具�
 
 | 工具             | 总体积 | 占原图 | PSNR  | SSIM   |
 | ---------------- | ------ | ------ | ----- | ------ |
-| tinywebp         | 567 KB | 30.8%  | 36.24 | 0.9762 |
+| tinywebp         | 564 KB | 30.6%  | 36.23 | 0.9760 |
 | tinywebp → WebP  | 213 KB | 11.6%  | 38.90 | 0.9856 |
 | TinyPNG          | 647 KB | 35.1%  | 36.26 | 0.9661 |
 | pngquant `65-80` | 737 KB | 40.0%  | 35.01 | 0.9723 |

@@ -82,12 +82,13 @@ describe('boxDownscale', () => {
     expect([...result.data]).toEqual([188, 188, 188, 255]);
   });
 
-  it('keeps flat colours exact and drops incomplete edges', () => {
+  it('keeps flat colours exact', () => {
     const data = new Uint8ClampedArray(5 * 4 * 4);
     for (let i = 0; i < data.length; i += 4) data.set([37, 142, 201, 255], i);
     const result = boxDownscale({ data, width: 5, height: 4 }, 2);
-    expect([result.width, result.height]).toEqual([2, 2]);
+    expect([result.width, result.height]).toEqual([3, 2]);
     expect([...result.data.subarray(0, 4)]).toEqual([37, 142, 201, 255]);
+    expect([...result.data.subarray(8, 12)]).toEqual([37, 142, 201, 255]);
   });
 
   it('ignores the colour of transparent pixels', () => {

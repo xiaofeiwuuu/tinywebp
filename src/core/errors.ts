@@ -4,6 +4,8 @@ export type TinyWebpErrorCode =
   | 'INVALID_IMAGE'
   | 'INVALID_OPTIONS'
   | 'IMAGE_TOO_LARGE'
+  | 'CODEC_LOAD_FAILED'
+  | 'ENCODE_FAILED'
   | 'TIMEOUT'
   | 'ABORTED'
   | 'WORKER_ERROR';

@@ -89,6 +89,52 @@ function probeWebp(bytes: Uint8Array, view: DataView): ImageInfo {
   throw invalid('WebP');
 }
 
+/** PNG properties that decide how the pixels must be handled. */
+export interface PngDetails {
+  /** Bits per sample: 1, 2, 4, 8 or 16. */
+  bitDepth: number;
+  /** EXIF orientation from an `eXIf` chunk, 1 (upright) when absent. */
+  orientation: number;
+}
+
+/** Reads the orientation tag (0x0112) from a TIFF-structured EXIF block. */
+function exifOrientation(view: DataView, start: number, length: number): number {
+  if (length < 14) return 1;
+  const order = view.getUint16(start);
+  if (order !== 0x4949 && order !== 0x4d4d) return 1;
+  const little = order === 0x4949;
+  const directory = start + view.getUint32(start + 4, little);
+  if (directory + 2 > start + length) return 1;
+  const entries = view.getUint16(directory, little);
+  for (let n = 0; n < entries; n++) {
+    const entry = directory + 2 + n * 12;
+    if (entry + 12 > start + length) break;
+    if (view.getUint16(entry, little) !== 0x0112) continue;
+    const value = view.getUint16(entry + 8, little);
+    return value >= 1 && value <= 8 ? value : 1;
+  }
+  return 1;
+}
+
+/** Reads {@link PngDetails} from a PNG file that {@link probeBytes} accepted. */
+export function pngDetails(bytes: Uint8Array): PngDetails {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let orientation = 1;
+  let offset = 8;
+  // `eXIf` may sit on either side of the image data, so walk every chunk.
+  while (offset + 12 <= bytes.length) {
+    const length = view.getUint32(offset);
+    const type = ascii(bytes, offset + 4, 4);
+    if (type === 'IEND') break;
+    if (type === 'eXIf' && offset + 8 + length <= bytes.length) {
+      orientation = exifOrientation(view, offset + 8, length);
+      break;
+    }
+    offset += 12 + length;
+  }
+  return { bitDepth: bytes[24], orientation };
+}
+
 /** Identifies the container and reads its dimensions without decoding pixels. */
 export function probeBytes(bytes: Uint8Array): ImageInfo {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

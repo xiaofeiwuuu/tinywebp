@@ -1,3 +1,4 @@
+import { TinyWebpError } from './errors.js';
 import type { Platform, RawImage, WasmAsset } from './types.js';
 
 /**
@@ -5,6 +6,11 @@ import type { Platform, RawImage, WasmAsset } from './types.js';
  *
  * Each codec module is imported and instantiated on first use, so a caller
  * that only ever writes WebP never loads the PNG or JPEG encoders.
+ *
+ * The codecs' own low-level modules are used directly rather than the jSquash
+ * wrapper functions. The wrappers remember a failed start forever, so one
+ * dropped network request would break a codec until the page reloads; here a
+ * failed load is forgotten and the next call tries again.
  */
 
 export interface JpegEncodeOptions {
@@ -51,8 +57,26 @@ export interface Codecs {
   resize(image: RawImage, width: number, height: number): Promise<RawImage>;
 }
 
-/** jSquash `init` functions accept a precompiled module; their typings vary. */
-type Init = (module?: WebAssembly.Module, emscriptenOptions?: object) => unknown;
+/** An Emscripten module factory, reduced to what is used here. */
+type EmscriptenFactory<M> = (options: object) => Promise<M>;
+
+interface JpegDecoderModule {
+  decode(data: ArrayBuffer, preserveOrientation: boolean): RawImage | null;
+}
+interface JpegEncoderModule {
+  encode(data: Uint8ClampedArray, width: number, height: number, options: object): Uint8Array;
+}
+interface WebpDecoderModule {
+  decode(data: ArrayBuffer): RawImage | null;
+}
+interface WebpEncoderModule {
+  encode(
+    data: Uint8ClampedArray,
+    width: number,
+    height: number,
+    options: object,
+  ): Uint8Array | null;
+}
 
 /**
  * libjpeg prints a caution for every `'sequential'` encode with coarse tables.
@@ -60,115 +84,156 @@ type Init = (module?: WebAssembly.Module, emscriptenOptions?: object) => unknown
  */
 const QUIET = { printErr: () => undefined };
 
+/** Index of the Lanczos3 filter in the resize bindings. */
+const LANCZOS3 = 3;
+
 /** Copies into a standalone ArrayBuffer, as the Emscripten bindings require. */
 const toArrayBuffer = (bytes: Uint8Array): ArrayBuffer =>
   bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 
-/** Index of the Lanczos3 filter in the resize bindings. */
-const LANCZOS3 = 3;
+/** A codec reported failure without saying why. */
+const failed = (what: string): Error => new Error(`${what} failed`);
 
-const asImageData = (image: RawImage): ImageData => image as unknown as ImageData;
-
-function once<T>(factory: () => Promise<T>): () => Promise<T> {
+/**
+ * Runs `factory` on first use and shares the result. A failure is reported as
+ * `CODEC_LOAD_FAILED` and not remembered, so the next call starts over.
+ */
+function once<T>(name: string, factory: () => Promise<T>): () => Promise<T> {
   let cached: Promise<T> | undefined;
   return () => {
-    cached ??= factory().catch((error: unknown) => {
+    cached ??= factory().catch((cause: unknown) => {
       cached = undefined;
-      throw error;
+      throw new TinyWebpError('CODEC_LOAD_FAILED', `Failed to load the ${name} codec`, { cause });
     });
     return cached;
   };
 }
 
 export function createCodecs(platform: Platform): Codecs {
-  const start = async (init: Init, asset: WasmAsset, options?: object): Promise<void> => {
-    const module = await platform.loadWasm(asset);
-    await (options ? init(module, options) : init(module));
+  /** Starts a wasm-bindgen module, which fetches its own binary when given none. */
+  const startBindgen = async (
+    init: (module?: WebAssembly.Module) => Promise<unknown>,
+    asset: WasmAsset,
+  ): Promise<void> => {
+    await init(await platform.loadWasm(asset));
   };
 
-  const png = once(async () => {
-    const module = await import('@jsquash/png/decode.js');
-    await start(module.init, 'png');
+  /** Starts an Emscripten module, which fetches its own binary when given none. */
+  const startEmscripten = async <M>(
+    factory: unknown,
+    asset: WasmAsset,
+    options?: object,
+  ): Promise<M> => {
+    const binary = await platform.loadWasm(asset);
+    const instantiateWasm = binary
+      ? (imports: WebAssembly.Imports, done: (instance: WebAssembly.Instance) => void) => {
+          const instance = new WebAssembly.Instance(binary, imports);
+          done(instance);
+          return instance.exports;
+        }
+      : undefined;
+    // `noInitialRun`: never invoke anything in the module on our behalf.
+    return (factory as EmscriptenFactory<M>)({ noInitialRun: true, instantiateWasm, ...options });
+  };
+
+  const png = once('PNG decoder', async () => {
+    const module = await import('@jsquash/png/codec/pkg/squoosh_png.js');
+    await startBindgen(module.default, 'png');
     return module;
   });
 
-  const oxipng = once(async () => {
-    // The single-threaded bindings, imported directly rather than through the
-    // package's `optimise.js`: that wrapper tells raw pixels from file bytes
-    // with `instanceof ImageData` (which Node lacks), and it also references a
-    // multi-threaded build that bundlers would ship although it only ever
-    // loads on cross-origin-isolated pages.
+  const oxipng = once('PNG encoder', async () => {
+    // The single-threaded build. The package also ships a multi-threaded one
+    // that only ever loads on cross-origin-isolated pages; importing the
+    // package entry point would make bundlers ship both.
     const module = await import('@jsquash/oxipng/codec/pkg/squoosh_oxipng.js');
-    await start(module.default, 'oxipng');
+    await startBindgen(module.default, 'oxipng');
     return module;
   });
 
-  const jpegDecoder = once(async () => {
-    const module = await import('@jsquash/jpeg/decode.js');
-    await start(module.init as Init, 'jpeg-dec');
-    return module.default;
+  const jpegDecoder = once('JPEG decoder', async () => {
+    const module = await import('@jsquash/jpeg/codec/dec/mozjpeg_dec.js');
+    return startEmscripten<JpegDecoderModule>(module.default, 'jpeg-dec');
   });
 
-  const jpegEncoder = once(async () => {
-    const module = await import('@jsquash/jpeg/encode.js');
-    await start(module.init as Init, 'jpeg-enc', QUIET);
-    return module.default;
-  });
-
-  const webpDecoder = once(async () => {
-    const module = await import('@jsquash/webp/decode.js');
-    await start(module.init as Init, 'webp-dec');
-    return module.default;
-  });
-
-  const webpEncoder = once(async () => {
-    const [module, { simd }] = await Promise.all([
-      import('@jsquash/webp/encode.js'),
-      import('wasm-feature-detect'),
+  const jpegEncoder = once('JPEG encoder', async () => {
+    const [module, { defaultOptions }] = await Promise.all([
+      import('@jsquash/jpeg/codec/enc/mozjpeg_enc.js'),
+      import('@jsquash/jpeg/meta.js'),
     ]);
-    // The encoder picks its SIMD build by the same check, so the binary matches.
-    await start(module.init as Init, (await simd()) ? 'webp-enc-simd' : 'webp-enc');
-    return module.default;
+    const encoder = await startEmscripten<JpegEncoderModule>(module.default, 'jpeg-enc', QUIET);
+    return { encoder, defaultOptions };
   });
 
-  const resizer = once(async () => {
+  const webpDecoder = once('WebP decoder', async () => {
+    const module = await import('@jsquash/webp/codec/dec/webp_dec.js');
+    return startEmscripten<WebpDecoderModule>(module.default, 'webp-dec');
+  });
+
+  const webpEncoder = once('WebP encoder', async () => {
+    const [{ simd }, { defaultOptions }] = await Promise.all([
+      import('wasm-feature-detect'),
+      import('@jsquash/webp/meta.js'),
+    ]);
+    const useSimd = await simd();
+    const module = useSimd
+      ? await import('@jsquash/webp/codec/enc/webp_enc_simd.js')
+      : await import('@jsquash/webp/codec/enc/webp_enc.js');
+    const asset = useSimd ? 'webp-enc-simd' : 'webp-enc';
+    const encoder = await startEmscripten<WebpEncoderModule>(module.default, asset);
+    return { encoder, defaultOptions };
+  });
+
+  const resizer = once('resizer', async () => {
     // The Lanczos bindings only: the package entry point also pulls in the
     // hqx and magic-kernel resamplers, which are never used here.
     const module = await import('@jsquash/resize/lib/resize/pkg/squoosh_resize.js');
-    await start(module.default, 'resize');
+    await startBindgen(module.default, 'resize');
     return module.resize;
   });
 
   return {
     async decodePng(bytes) {
-      return (await png()).decode(toArrayBuffer(bytes));
+      const { decode } = await png();
+      return decode(bytes);
     },
     async decodeJpeg(bytes) {
+      const decoder = await jpegDecoder();
       // `preserveOrientation` bakes the EXIF rotation into the pixels, which
       // keeps the image upright once metadata is stripped.
-      return (await jpegDecoder())(toArrayBuffer(bytes), { preserveOrientation: true });
+      const image = decoder.decode(toArrayBuffer(bytes), true);
+      if (!image) throw failed('JPEG decoding');
+      return image;
     },
     async decodeWebp(bytes) {
-      return (await webpDecoder())(toArrayBuffer(bytes));
+      const decoder = await webpDecoder();
+      const image = decoder.decode(toArrayBuffer(bytes));
+      if (!image) throw failed('WebP decoding');
+      return image;
     },
     async encodeJpeg(image, { quality, mode, thorough }) {
-      const encode = await jpegEncoder();
-      const options = {
+      const { encoder, defaultOptions } = await jpegEncoder();
+      return encoder.encode(image.data, image.width, image.height, {
+        ...defaultOptions,
         quality,
         baseline: mode === 'baseline',
         progressive: mode === 'progressive',
         trellis_multipass: thorough,
         trellis_opt_zero: thorough,
         trellis_opt_table: thorough,
-      };
-      return new Uint8Array(await encode(asImageData(image), options));
+      });
     },
     async encodeWebp(image, { quality, lossless, method }) {
-      const encode = await webpEncoder();
+      const { encoder, defaultOptions } = await webpEncoder();
       const options = lossless
         ? { lossless: 1, quality: 75, method, exact: 1 }
         : { quality, method };
-      return new Uint8Array(await encode(asImageData(image), options));
+      const result = encoder.encode(image.data, image.width, image.height, {
+        ...defaultOptions,
+        ...options,
+      });
+      if (!result) throw failed('WebP encoding');
+      return result;
     },
     async encodePng(image, { exact, level }) {
       const { optimise_raw } = await oxipng();

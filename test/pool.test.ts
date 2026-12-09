@@ -240,6 +240,32 @@ describe('worker pool', () => {
     expect([...second.bytes]).toEqual([1, 2, 3]);
   });
 
+  it('copies the input before returning, not after its first await', async () => {
+    const { pool, workers } = setup({ size: 1 });
+    const input = new Uint8Array([9, 8, 7]);
+    void pool.compress(input);
+    input.fill(0); // same tick: the caller reuses its buffer straight away
+    await flush();
+    expect([...workers[0].requests[0].bytes]).toEqual([9, 8, 7]);
+  });
+
+  it('treats an unbounded time limit as none and clamps a huge one', async () => {
+    for (const timeoutMs of [Infinity, 2 ** 31, Number.MAX_SAFE_INTEGER]) {
+      const { pool, workers } = setup({ size: 1, timeoutMs });
+      const result = codeOf(pool.compress(INPUT));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // A delay above 2^31 - 1 ms would otherwise fire after 1 ms.
+      expect(workers[0].terminated).toBe(false);
+      workers[0].finish();
+      expect(await result).toBe('resolved');
+      pool.terminate();
+    }
+  });
+
+  it.each([0, -5, NaN, '100' as unknown as number])('rejects timeoutMs %s', (timeoutMs) => {
+    expect(() => setup({ timeoutMs })).toThrow(TinyWebpError);
+  });
+
   it('reports a worker that cannot be started and keeps serving', async () => {
     let attempts = 0;
     const worker = new FakeWorker();

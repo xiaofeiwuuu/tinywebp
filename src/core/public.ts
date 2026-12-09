@@ -4,6 +4,7 @@ export type {
   CompressInput,
   CompressOptions,
   CompressResult,
+  CompressWarning,
   ImageFormat,
   ImageInfo,
 } from './types.js';
