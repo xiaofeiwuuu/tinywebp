@@ -2,9 +2,9 @@ import { createCodecs, type Codecs } from './codecs.js';
 import { TinyWebpError, throwIfAborted } from './errors.js';
 import { headBytes, toBytes } from './input.js';
 import { applyOrientation } from './orient.js';
-import { pngDetails, probeBytes } from './probe.js';
+import { jpegComponents, pngDetails, probeBytes } from './probe.js';
 import { hasAtMostColors, quantize } from './quantize.js';
-import { boxDownscale } from './resize.js';
+import { areaDownscale } from './resize.js';
 import { downscale, sampleForSearch } from './sample.js';
 import { createScorer } from './score.js';
 import type {
@@ -31,8 +31,13 @@ const MIN_RESAMPLER_REDUCTION = 2;
 const PREFILTER_MIN_PIXELS = 1_000_000;
 /** Bytes of a Blob read to find its header; a JPEG's can sit behind large metadata. */
 const PROBE_HEAD_BYTES = 256 * 1024;
-/** Largest side each container can store. */
-const MAX_SIDE: Record<ImageFormat, number> = { png: 2 ** 31 - 1, jpeg: 65_535, webp: 16_383 };
+/**
+ * Largest side each encoder accepts. For JPEG that is libjpeg's own limit,
+ * a little below the 65 535 the container could store.
+ */
+const MAX_SIDE: Record<ImageFormat, number> = { png: 2 ** 31 - 1, jpeg: 65_500, webp: 16_383 };
+/** Each further read of a Blob's head is this many times longer. */
+const PROBE_GROWTH = 8;
 const DEFAULT_COLORS = 256;
 const DITHER_STRENGTH = 0.85;
 /**
@@ -336,14 +341,16 @@ export function createCompressor(platform: Platform): Compressor {
 
   return {
     async probe(input) {
-      const head = await headBytes(input, PROBE_HEAD_BYTES);
-      try {
-        return probeBytes(head);
-      } catch (error) {
-        // The header may lie beyond the part of a Blob that was read.
-        const all = await toBytes(input);
-        if (all.byteLength === head.byteLength) throw error;
-        return probeBytes(all);
+      // Read a Blob from the front, in growing pieces, until the header is
+      // conclusive: metadata can push what decides the answer far back.
+      for (let limit = PROBE_HEAD_BYTES; ; limit *= PROBE_GROWTH) {
+        const head = await headBytes(input, limit);
+        const complete = head.byteLength < limit;
+        try {
+          return probeBytes(head, complete);
+        } catch (error) {
+          if (complete) throw error;
+        }
       }
     },
 
@@ -352,6 +359,13 @@ export function createCompressor(platform: Platform): Compressor {
       const bytes = await toBytes(input);
       const info = probeBytes(bytes);
       const o = resolveOptions(options, info.format);
+      if (info.format === 'jpeg' && jpegComponents(bytes) === 4) {
+        // A valid file, but the decoder cannot convert these colours.
+        throw new TinyWebpError(
+          'UNSUPPORTED_FORMAT',
+          'CMYK / YCCK (four-channel) JPEG images are not supported',
+        );
+      }
 
       if (info.animated) {
         throw new TinyWebpError(
@@ -411,13 +425,18 @@ export function createCompressor(platform: Platform): Compressor {
         const fitted = fitWithin(image.width, image.height, o.maxWidth, o.maxHeight);
         resized = fitted.width !== image.width || fitted.height !== image.height;
         if (resized) {
-          // For big reductions of big images, a cheap box filter goes part of
-          // the way and the Lanczos resampler still does the last 2× or more,
+          // For big reductions of big images, a cheap area average goes part
+          // of the way and the Lanczos resampler still does the last 2× or more,
           // which keeps the result within ~50 dB of Lanczos alone at a fraction
           // of the time.
           const ratio = Math.min(image.width / fitted.width, image.height / fitted.height);
-          if (image.width * image.height >= PREFILTER_MIN_PIXELS) {
-            image = boxDownscale(image, Math.floor(ratio / MIN_RESAMPLER_REDUCTION));
+          const factor = Math.floor(ratio / MIN_RESAMPLER_REDUCTION);
+          if (factor > 1 && image.width * image.height >= PREFILTER_MIN_PIXELS) {
+            image = areaDownscale(
+              image,
+              Math.ceil(image.width / factor),
+              Math.ceil(image.height / factor),
+            );
           }
           if (image.width !== fitted.width || image.height !== fitted.height) {
             image = await codecs.resize(image, fitted.width, fitted.height);

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { boxDownscale } from '../src/core/resize.js';
+import { areaDownscale } from '../src/core/resize.js';
 import { createScorer, score } from '../src/core/score.js';
 import { ssim } from '../src/core/ssim.js';
 import type { RawImage } from '../src/core/types.js';
@@ -68,9 +68,9 @@ describe('score', () => {
   });
 });
 
-describe('boxDownscale', () => {
-  it('returns the input untouched at factor 1', () => {
-    expect(boxDownscale(source1x1(), 1)).toEqual(source1x1());
+describe('areaDownscale', () => {
+  it('returns the input untouched when nothing shrinks', () => {
+    expect(areaDownscale(source1x1(), 1, 1)).toEqual(source1x1());
   });
 
   it('averages in linear light, not in sRGB values', () => {
@@ -78,14 +78,14 @@ describe('boxDownscale', () => {
     const data = new Uint8ClampedArray([
       0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255,
     ]);
-    const result = boxDownscale({ data, width: 2, height: 2 }, 2);
+    const result = areaDownscale({ data, width: 2, height: 2 }, 1, 1);
     expect([...result.data]).toEqual([188, 188, 188, 255]);
   });
 
   it('keeps flat colours exact', () => {
     const data = new Uint8ClampedArray(5 * 4 * 4);
     for (let i = 0; i < data.length; i += 4) data.set([37, 142, 201, 255], i);
-    const result = boxDownscale({ data, width: 5, height: 4 }, 2);
+    const result = areaDownscale({ data, width: 5, height: 4 }, 3, 2);
     expect([result.width, result.height]).toEqual([3, 2]);
     expect([...result.data.subarray(0, 4)]).toEqual([37, 142, 201, 255]);
     expect([...result.data.subarray(8, 12)]).toEqual([37, 142, 201, 255]);
@@ -95,7 +95,9 @@ describe('boxDownscale', () => {
     const data = new Uint8ClampedArray([
       200, 100, 50, 255, 0, 255, 0, 0, 200, 100, 50, 255, 0, 255, 0, 0,
     ]);
-    expect([...boxDownscale({ data, width: 2, height: 2 }, 2).data]).toEqual([200, 100, 50, 128]);
+    expect([...areaDownscale({ data, width: 2, height: 2 }, 1, 1).data]).toEqual([
+      200, 100, 50, 128,
+    ]);
   });
 });
 

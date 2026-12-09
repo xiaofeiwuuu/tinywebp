@@ -88,7 +88,7 @@ export default defineConfig({ worker: { format: 'es' } });
 
 `createWorkerPool({ size, timeoutMs })`：`size` 是最大 Worker 数（Node 默认为空闲核数、最多 4；浏览器默认 2），
 `timeoutMs` 是单张图片的时间上限（毫秒，从 Worker 开始处理算起），超时后终止并替换该 Worker；不传或传 `Infinity` 表示不限时。
-调用 `pool.compress()` 时输入会被立即复制，返回后可以马上复用自己的缓冲区。直接调用 `compress()` 不复制输入，
+调用 `pool.compress()` 时输入和选项都会被立即复制，返回后可以马上复用自己的缓冲区和数组。直接调用 `compress()` 不复制输入，
 在返回的 Promise 结束之前不要修改它。
 
 ## 返回值
@@ -140,18 +140,18 @@ if (result.warnings.includes('TARGET_NOT_REACHED')) {
 
 所有主动抛出的错误都是 `TinyWebpError`，按 `error.code` 判断：
 
-| code                    | 含义                                                                 |
-| ----------------------- | -------------------------------------------------------------------- |
-| `UNSUPPORTED_FORMAT`    | 不是 PNG / JPEG / WebP                                               |
-| `UNSUPPORTED_ANIMATION` | 动图（APNG、动态 WebP）                                              |
-| `INVALID_IMAGE`         | 文件损坏或被截断                                                     |
-| `INVALID_OPTIONS`       | 选项不合法                                                           |
-| `IMAGE_TOO_LARGE`       | 超过 `maxPixels`，或边长超过输出格式的上限（WebP 16383、JPEG 65535） |
-| `CODEC_LOAD_FAILED`     | 编解码器（WASM）加载失败，例如网络中断；下次调用会重新加载           |
-| `ENCODE_FAILED`         | 编码器内部出错                                                       |
-| `TIMEOUT`               | 超过 Worker 池的 `timeoutMs`                                         |
-| `ABORTED`               | 被 `signal` 取消，或 Worker 池已终止                                 |
-| `WORKER_ERROR`          | Worker 崩溃                                                          |
+| code                    | 含义                                                               |
+| ----------------------- | ------------------------------------------------------------------ |
+| `UNSUPPORTED_FORMAT`    | 不是 PNG / JPEG / WebP，或是不支持的 CMYK（四通道）JPEG            |
+| `UNSUPPORTED_ANIMATION` | 动图（APNG、动态 WebP）                                            |
+| `INVALID_IMAGE`         | 文件损坏或被截断                                                   |
+| `INVALID_OPTIONS`       | 选项不合法                                                         |
+| `IMAGE_TOO_LARGE`       | 超过 `maxPixels`，或边长超过编码器的上限（WebP 16383、JPEG 65500） |
+| `CODEC_LOAD_FAILED`     | 编解码器（WASM）加载失败，例如网络中断；下次调用会重新加载         |
+| `ENCODE_FAILED`         | 编码器内部出错                                                     |
+| `TIMEOUT`               | 超过 Worker 池的 `timeoutMs`                                       |
+| `ABORTED`               | 被 `signal` 取消，或 Worker 池已终止                               |
+| `WORKER_ERROR`          | Worker 崩溃                                                        |
 
 ## 行为说明与已知限制
 
@@ -164,7 +164,7 @@ if (result.warnings.includes('TARGET_NOT_REACHED')) {
   如果量化后的文件没有更小，返回的仍是 4 色原图。需要强制应用参数时，可以换一种输出格式或加上缩放。
 - **画质评估**：分数取“亮度 SSIM”和“整体色差”中较低的一个；带透明度的图片分别垫在黑底和白底上评估，取较差的结果。色差项只衡量大面积偏色、褪色和调色板误差，不衡量色度抽样造成的边缘细微溢色。自动搜索的质量不低于 60。
 - **抽样评估**：超过 150 万像素的图片只抽取均匀分布的若干区块来搜索质量，细节集中在少数区域的大图，实际画质可能低于目标。
-- **不支持**：动图、GIF、AVIF、HEIC。16 位 PNG 只有在 `lossless: true`、不改格式、不缩放时保持 16 位，其余情况按 8 位处理。
+- **不支持**：动图、GIF、AVIF、HEIC，以及印刷用的 CMYK JPEG。16 位 PNG 只有在 `lossless: true`、不改格式、不缩放时保持 16 位，其余情况按 8 位处理。
 - 仅提供 ESM；CommonJS 项目需要 Node ≥ 22.12 的 `require(esm)` 或动态 `import()`。
 
 ## 实测数据

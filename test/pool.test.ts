@@ -266,6 +266,28 @@ describe('worker pool', () => {
     expect(() => setup({ timeoutMs })).toThrow(TinyWebpError);
   });
 
+  it('captures the options at the call, like the input', async () => {
+    const { pool, workers } = setup({ size: 1 });
+    const background: [number, number, number] = [255, 255, 255];
+    void pool.compress(INPUT);
+    void pool.compress(INPUT, { format: 'jpeg', background });
+    background.fill(0); // reused while the task waits in the queue
+    await flush();
+    workers[0].finish();
+    await flush();
+    expect(workers[0].requests[1].options).toEqual({ format: 'jpeg', background: [255, 255, 255] });
+  });
+
+  it('rejects options that cannot be copied without disturbing the pool', async () => {
+    const { pool, workers } = setup({ size: 1 });
+    const bad = { quality: (() => 80) as unknown as number };
+    expect(await codeOf(pool.compress(INPUT, bad))).toBe('INVALID_OPTIONS');
+    const next = codeOf(pool.compress(INPUT));
+    await flush();
+    workers[0].finish();
+    expect(await next).toBe('resolved');
+  });
+
   it('reports a worker that cannot be started and keeps serving', async () => {
     let attempts = 0;
     const worker = new FakeWorker();

@@ -180,7 +180,14 @@ export function createWorkerPool(
   return {
     async compress(input, options = {}) {
       const { signal, ...rest } = options;
-      const transferable: TransferableOptions = rest;
+      // Options are captured now, like the input bytes: a queued task must
+      // not see an array (such as `background`) the caller changes later.
+      let transferable: TransferableOptions;
+      try {
+        transferable = structuredClone(rest);
+      } catch (cause) {
+        throw new TinyWebpError('INVALID_OPTIONS', 'Options cannot be sent to a worker', { cause });
+      }
       // Copy an in-memory input before the first `await`, while the caller
       // is still blocked: from here on they may reuse their buffer, and the
       // copy is what gets transferred to the worker. (`new Uint8Array(view)`,

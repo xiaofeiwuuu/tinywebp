@@ -12,7 +12,7 @@ import { applyOrientation } from '../src/core/orient.js';
 import { createCompressor } from '../src/core/pipeline.js';
 import { pngDetails } from '../src/core/probe.js';
 import { quantize } from '../src/core/quantize.js';
-import { boxDownscale } from '../src/core/resize.js';
+import { areaDownscale } from '../src/core/resize.js';
 import { score } from '../src/core/score.js';
 import { ssim } from '../src/core/ssim.js';
 import type { Platform, RawImage } from '../src/core/types.js';
@@ -251,15 +251,45 @@ describe('resizing', () => {
     expect(pixelAt(decoded, 1, 0)[0]).toBeGreaterThan(pixelAt(decoded, 0, 0)[0]);
   });
 
-  it('box-averages partial edge blocks instead of dropping them', () => {
-    const source = paint(5, 5, (x, y) =>
-      x === 4 || y === 4 ? [255, 255, 255, 255] : [0, 0, 0, 255],
+  it('weights every source pixel by the area it covers', () => {
+    // 3 → 2: each output pixel covers 1.5 source pixels. In linear light,
+    // [1, 0, 0] becomes [1/1.5, 0]: two thirds of full light is sRGB 213.
+    const source = paint(3, 1, (x) => (x === 0 ? [255, 255, 255, 255] : [0, 0, 0, 255]));
+    const result = areaDownscale(source, 2, 1);
+    expect([pixelAt(result, 0, 0)[0], pixelAt(result, 1, 0)[0]]).toEqual([213, 0]);
+    // The middle pixel is shared half and half: a third of full light each.
+    const middle = areaDownscale(
+      paint(3, 1, (x) => (x === 1 ? [255, 255, 255, 255] : [0, 0, 0, 255])),
+      2,
+      1,
     );
-    const result = boxDownscale(source, 2);
-    expect([result.width, result.height]).toEqual([3, 3]);
-    expect(pixelAt(result, 0, 0)).toEqual([0, 0, 0, 255]);
-    expect(pixelAt(result, 2, 0)).toEqual([255, 255, 255, 255]);
-    expect(pixelAt(result, 2, 2)).toEqual([255, 255, 255, 255]);
+    expect(pixelAt(middle, 0, 0)[0]).toBe(pixelAt(middle, 1, 0)[0]);
+    expect(pixelAt(middle, 0, 0)[0]).toBe(156);
+  });
+
+  it('keeps a one-pixel edge line at its true weight when shrinking a large image', async () => {
+    // 0.1.1 dropped the line; 0.2.0 kept it but counted the one-pixel-wide
+    // edge block as a whole pixel, turning near-black into mid-grey.
+    const lined = paint(1001, 1001, (x) => (x === 1000 ? [255, 255, 255, 255] : [0, 0, 0, 255]));
+    const result = await compress(await toPng(lined), { maxWidth: 1, lossless: true });
+    const [value] = pixelAt(await codecs.decodePng(result.data), 0, 0);
+    const [lanczos] = pixelAt(await codecs.resize(lined, 1, 1), 0, 0);
+    // One column in 1001 of full light is sRGB 3; Lanczos alone lands on 2.
+    expect(value).toBeGreaterThan(0);
+    expect(Math.abs(value - lanczos)).toBeLessThanOrEqual(3);
+  });
+
+  it('agrees with the resampler alone on a large photo-like image', async () => {
+    const source = photoLike(1203, 901);
+    const result = await compress(await toPng(source), { maxWidth: 100, lossless: true });
+    const viaPipeline = await codecs.decodePng(result.data);
+    const direct = await codecs.resize(source, 100, 75);
+    expect([viaPipeline.width, viaPipeline.height]).toEqual([100, 75]);
+    let worst = 0;
+    for (let i = 0; i < direct.data.length; i++) {
+      worst = Math.max(worst, Math.abs(direct.data[i] - viaPipeline.data[i]));
+    }
+    expect(worst).toBeLessThanOrEqual(4);
   });
 });
 
@@ -332,6 +362,60 @@ describe('inputs', () => {
       width: 64,
       height: 48,
     });
+  });
+});
+
+describe('probe: partial reads', () => {
+  const filler = new Uint8Array(300 * 1024).fill(65);
+
+  it('gives the same answer for a Blob as for its bytes', async () => {
+    const still = withPngChunk(await toPng(photoLike(40, 30)), 'tEXt', filler);
+    // An (empty) acTL after the bulky text chunk, as in an APNG with metadata.
+    const animated = withPngChunk(
+      withPngChunk(await toPng(photoLike(40, 30)), 'acTL', new Uint8Array(8)),
+      'tEXt',
+      filler,
+    );
+    for (const [file, expected] of [
+      [still, false],
+      [animated, true],
+    ] as const) {
+      expect((await probe(file)).animated).toBe(expected);
+      expect(await probe(new Blob([file as unknown as BlobPart]))).toEqual(await probe(file));
+    }
+    expect(await codeOf(compress(new Blob([animated as unknown as BlobPart])))).toBe(
+      'UNSUPPORTED_ANIMATION',
+    );
+  });
+
+  it('still reports a genuinely truncated file', async () => {
+    const png = withPngChunk(await toPng(photoLike(40, 30)), 'tEXt', filler);
+    const cut = png.slice(0, 280 * 1024); // ends inside the text chunk
+    expect(await codeOf(probe(new Blob([cut as unknown as BlobPart])))).toBe('resolved');
+    expect(await codeOf(compress(cut))).toBe('INVALID_IMAGE');
+  });
+});
+
+describe('JPEG limits', () => {
+  it('rejects a side beyond what the encoder accepts before encoding', async () => {
+    const strip = (width: number) => toPng(paint(width, 1, () => [9, 9, 9, 255]));
+    const fits = await compress(await strip(65_500), { format: 'jpeg', quality: 80 });
+    expect(fits.width).toBe(65_500);
+    const tooWide = compress(await strip(65_501), { format: 'jpeg', quality: 80 });
+    expect(await codeOf(tooWide)).toBe('IMAGE_TOO_LARGE');
+  });
+
+  it('names an unsupported colour space instead of calling the file corrupt', async () => {
+    // 16×12 CMYK JPEG written by ImageMagick.
+    const cmyk = Buffer.from(
+      '/9j/7gAOQWRvYmUAZAAAAAAC/9sAQwANCQoLCggNCwoLDg4NDxMgFRMSEhMnHB4XIC4pMTAuKS0sMzpKPjM2RjcsLUBXQUZMTlJTUjI+WmFaUGBKUVJP/9sAQwEODg4TERMmFRUmTzUtNU9PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P/8AAFAgADAAQBAEiAAIRAQMRAQQiAP/EABYAAQEBAAAAAAAAAAAAAAAAAAAFBv/EABwQAAEEAwEAAAAAAAAAAAAAAAACAwRSEhMVkf/EABUBAQEAAAAAAAAAAAAAAAAAAAUG/8QAGREAAgMBAAAAAAAAAAAAAAAAABYCBFFS/9oADgQBAAIRAxEEAAA/ALOblFeDNyivC/obqNDdSVYLWgS7Ho0fek0WO9Jos0HOjUHOjUP/2Q==',
+      'base64',
+    );
+    expect(await probe(cmyk)).toMatchObject({ format: 'jpeg', width: 16, height: 12 });
+    const error: unknown = await compress(cmyk, { format: 'webp' }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(TinyWebpError);
+    expect((error as TinyWebpError).code).toBe('UNSUPPORTED_FORMAT');
+    expect((error as TinyWebpError).message).toMatch(/CMYK/);
   });
 });
 

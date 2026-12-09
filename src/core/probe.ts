@@ -10,24 +10,34 @@ const uint24 = (bytes: Uint8Array, offset: number): number =>
 const invalid = (what: string): TinyWebpError =>
   new TinyWebpError('INVALID_IMAGE', `Corrupt or truncated ${what} file`);
 
-function probePng(bytes: Uint8Array, view: DataView): ImageInfo {
+function probePng(bytes: Uint8Array, view: DataView, complete: boolean): ImageInfo {
   if (bytes.length < 33 || ascii(bytes, 12, 4) !== 'IHDR') throw invalid('PNG');
   const width = view.getUint32(16);
   const height = view.getUint32(20);
   // An APNG declares itself with an `acTL` chunk before the first `IDAT`.
-  let animated = false;
   let offset = 8;
   while (offset + 12 <= bytes.length) {
     const length = view.getUint32(offset);
     const type = ascii(bytes, offset + 4, 4);
-    if (type === 'acTL') animated = true;
-    if (type === 'acTL' || type === 'IDAT' || type === 'IEND') break;
+    if (type === 'acTL') return { format: 'png', width, height, animated: true };
+    if (type === 'IDAT' || type === 'IEND')
+      return { format: 'png', width, height, animated: false };
     offset += 12 + length;
   }
-  return { format: 'png', width, height, animated };
+  // Ran out of bytes before the image data: with only the head of a file in
+  // hand that says nothing, and the caller must come back with more.
+  if (!complete) throw invalid('PNG');
+  return { format: 'png', width, height, animated: false };
 }
 
-function probeJpeg(bytes: Uint8Array, view: DataView): ImageInfo {
+interface JpegFrame {
+  width: number;
+  height: number;
+  /** Colour components: 1 grey, 3 YCbCr / RGB, 4 CMYK / YCCK. */
+  components: number;
+}
+
+function jpegFrame(bytes: Uint8Array, view: DataView): JpegFrame {
   let offset = 2;
   while (offset + 4 <= bytes.length) {
     if (bytes[offset] !== 0xff) throw invalid('JPEG');
@@ -44,18 +54,28 @@ function probeJpeg(bytes: Uint8Array, view: DataView): ImageInfo {
     const isStartOfFrame =
       marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
     if (isStartOfFrame) {
-      if (offset + 9 > bytes.length) break;
+      if (offset + 10 > bytes.length) break;
       return {
-        format: 'jpeg',
         width: view.getUint16(offset + 7),
         height: view.getUint16(offset + 5),
-        animated: false,
+        components: bytes[offset + 9],
       };
     }
     if (marker === 0xd9 || marker === 0xda) break;
     offset += 2 + view.getUint16(offset + 2);
   }
   throw invalid('JPEG');
+}
+
+function probeJpeg(bytes: Uint8Array, view: DataView): ImageInfo {
+  const { width, height } = jpegFrame(bytes, view);
+  return { format: 'jpeg', width, height, animated: false };
+}
+
+/** Number of colour components of a JPEG that {@link probeBytes} accepted. */
+export function jpegComponents(bytes: Uint8Array): number {
+  return jpegFrame(bytes, new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength))
+    .components;
 }
 
 function probeWebp(bytes: Uint8Array, view: DataView): ImageInfo {
@@ -135,11 +155,17 @@ export function pngDetails(bytes: Uint8Array): PngDetails {
   return { bitDepth: bytes[24], orientation };
 }
 
-/** Identifies the container and reads its dimensions without decoding pixels. */
-export function probeBytes(bytes: Uint8Array): ImageInfo {
+/**
+ * Identifies the container and reads its dimensions without decoding pixels.
+ *
+ * Pass `complete = false` when `bytes` is only the head of a file: an answer
+ * that the missing part could change is then refused with `INVALID_IMAGE`,
+ * exactly as a truncated file would be, instead of being guessed.
+ */
+export function probeBytes(bytes: Uint8Array, complete = true): ImageInfo {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (bytes.length >= 8 && view.getUint32(0) === 0x89504e47 && view.getUint32(4) === 0x0d0a1a0a) {
-    return probePng(bytes, view);
+    return probePng(bytes, view, complete);
   }
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
     return probeJpeg(bytes, view);
