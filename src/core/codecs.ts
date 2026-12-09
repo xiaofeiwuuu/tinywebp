@@ -64,6 +64,9 @@ const QUIET = { printErr: () => undefined };
 const toArrayBuffer = (bytes: Uint8Array): ArrayBuffer =>
   bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 
+/** Index of the Lanczos3 filter in the resize bindings. */
+const LANCZOS3 = 3;
+
 const asImageData = (image: RawImage): ImageData => image as unknown as ImageData;
 
 function once<T>(factory: () => Promise<T>): () => Promise<T> {
@@ -90,10 +93,14 @@ export function createCodecs(platform: Platform): Codecs {
   });
 
   const oxipng = once(async () => {
-    const module = await import('@jsquash/oxipng/optimise.js');
-    // Call the bindings directly: the package's own wrapper tells raw pixels
-    // from file bytes with `instanceof ImageData`, which Node does not have.
-    return module.init(await platform.loadWasm('oxipng'));
+    // The single-threaded bindings, imported directly rather than through the
+    // package's `optimise.js`: that wrapper tells raw pixels from file bytes
+    // with `instanceof ImageData` (which Node lacks), and it also references a
+    // multi-threaded build that bundlers would ship although it only ever
+    // loads on cross-origin-isolated pages.
+    const module = await import('@jsquash/oxipng/codec/pkg/squoosh_oxipng.js');
+    await start(module.default, 'oxipng');
+    return module;
   });
 
   const jpegDecoder = once(async () => {
@@ -125,9 +132,11 @@ export function createCodecs(platform: Platform): Codecs {
   });
 
   const resizer = once(async () => {
-    const module = await import('@jsquash/resize');
-    await start(module.initResize, 'resize');
-    return module.default;
+    // The Lanczos bindings only: the package entry point also pulls in the
+    // hqx and magic-kernel resamplers, which are never used here.
+    const module = await import('@jsquash/resize/lib/resize/pkg/squoosh_resize.js');
+    await start(module.default, 'resize');
+    return module.resize;
   });
 
   return {
@@ -171,7 +180,11 @@ export function createCodecs(platform: Platform): Codecs {
     },
     async resize(image, width, height) {
       const resize = await resizer();
-      return resize(asImageData(image), { width, height });
+      const { data } = image;
+      const input = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      // Premultiplied alpha and linear light, so edges neither fringe nor darken.
+      const output = resize(input, image.width, image.height, width, height, LANCZOS3, true, true);
+      return { data: output, width, height };
     },
   };
 }
